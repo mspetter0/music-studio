@@ -1,0 +1,390 @@
+import type { ApiSettings } from './audio/externalApi';
+
+export type TrackKind = 'mr' | 'vocal' | 'inst' | 'test';
+
+export interface Clip {
+  id: string;
+  name: string;
+  bufferId: string;
+  /** timeline position in seconds */
+  start: number;
+  /** offset into the source buffer in seconds */
+  offset: number;
+  /** playable length in seconds (timeline length) */
+  duration: number;
+  fadeIn: number;
+  fadeOut: number;
+  gain: number;
+  /** stacking order inside the lane (0 = bottom) */
+  layer: number;
+  /* ---- manual tuning (all optional so older clips stay valid) ---- */
+  /** manual transpose in semitones (-12..+12) */
+  pitchSemis?: number;
+  /** manual fine tune in cents (-50..+50) */
+  pitchCents?: number;
+  /** playback speed / time-stretch ratio (0.85..1.15); pitch is preserved by the worklet */
+  speed?: number;
+  /** timeline nudge in ms (-250..+250) applied to `start` */
+  nudgeMs?: number;
+  /** per-section pitch offsets, times local to the clip in timeline seconds */
+  pitchSegments?: PitchSegment[];
+}
+
+export interface PitchSegment {
+  id: string;
+  /** local start in seconds from the clip start */
+  start: number;
+  end: number;
+  /** +/- cents applied inside the section */
+  cents: number;
+}
+
+export interface EqSettings {
+  low: number; // dB -12..+12
+  mid: number;
+  high: number;
+}
+
+export interface CompSettings {
+  on: boolean;
+  threshold: number; // dB -60..0
+  ratio: number; // 1..20
+  makeup: number; // dB
+}
+
+export interface GateSettings {
+  on: boolean;
+  threshold: number; // dB -80..-10
+}
+
+export interface TrackFx {
+  highpass: number; // Hz, 20 = off
+  gate: GateSettings;
+  eq: EqSettings;
+  comp: CompSettings;
+  reverb: number; // 0..1 send
+  delay: number; // 0..1 send
+}
+
+export interface Track {
+  id: string;
+  name: string;
+  kind: TrackKind;
+  color: string;
+  clips: Clip[];
+  volume: number; // 0..1.5
+  pan: number; // -1..1
+  mute: boolean;
+  solo: boolean;
+  fx: TrackFx;
+}
+
+export type ScaleName = 'major' | 'minor' | 'pentatonic';
+
+export interface PitchSettings {
+  on: boolean;
+  key: string; // 'C' | 'C#' ...
+  scale: ScaleName;
+  strength: number; // 0..100
+}
+
+export interface MasterSettings {
+  eq: EqSettings;
+  comp: CompSettings;
+  limiterOn: boolean;
+  ceilingDb: number;
+  targetLufs: number;
+  gainDb: number;
+  pitch: PitchSettings;
+  /** true = A/B "before" (dry) */
+  bypass: boolean;
+}
+
+/* ------------------------------------------------ genre · reference match */
+
+export type GenreKey = 'ballad' | 'hiphop' | 'jazz' | 'rnb' | 'indie' | 'rock';
+
+/** Source of the applied mix/master character. */
+export type GenreSource = 'preset' | 'text' | 'file' | 'sample';
+
+/** Everything a genre preset / reference match writes into the project. */
+export interface GenreTarget {
+  eq: EqSettings; // master EQ (dB)
+  comp: CompSettings; // master compressor
+  limiterOn: boolean;
+  ceilingDb: number;
+  targetLufs: number;
+  gainDb: number;
+  pitchStrength: number; // auto pitch correction 0..100
+  vocalEq: EqSettings;
+  vocalComp: CompSettings;
+  vocalReverb: number; // 0..1 send
+  vocalDelay: number;
+  vocalHighpass: number; // Hz
+  vocalGate: number; // dB
+  vocalVolume: number;
+  mrVolume: number;
+}
+
+/** Loudness / tone measurements of a reference (or of the current mix). */
+export interface RefStats {
+  lowShare: number;
+  midShare: number;
+  highShare: number;
+  lufs: number;
+  crestDb: number;
+  centroidHz: number;
+  tiltDb: number;
+  duration: number;
+}
+
+export interface GenrePreset {
+  key: GenreKey;
+  label: string;
+  en: string;
+  hint: string;
+  target: GenreTarget;
+  /** Characteristic reference: band energy shares + loudness + crest factor. */
+  reference: { lufs: number; crestDb: number; low: number; mid: number; high: number };
+  /** Text keywords that pick this genre when no chip is selected. */
+  keywords: string[];
+}
+
+export interface GenreResult {
+  genre: GenreKey;
+  source: GenreSource;
+  label: string;
+  badge: string;
+  lowDb: number;
+  midDb: number;
+  highDb: number;
+  targetLufs: number;
+  measuredLufs: number | null;
+  crestDb: number | null;
+  pitchStrength: number;
+  reverb: number;
+  delay: number;
+  comp: { threshold: number; ratio: number };
+  keywords: string[];
+  notes: string[];
+  at: number;
+}
+
+export interface GenreState {
+  selected: GenreKey | null;
+  busy: boolean;
+  step: string;
+  refInput: string;
+  refStats: RefStats | null;
+  refLabel: string | null;
+  refBufferId: string | null;
+  result: GenreResult | null;
+}
+
+export interface ExportItem {
+  id: string;
+  name: string;
+  createdAt: number;
+  duration: number;
+  mode: 'mix' | 'master';
+  url: string;
+  size: number;
+  lufs: number | null;
+  peakDb: number | null;
+  gainDb: number;
+  engine: 'builtin' | 'euphona' | 'roex';
+}
+
+export interface AIResult {
+  key: string;
+  scale: ScaleName;
+  lufsBefore: number;
+  lufsAfter: number;
+  peakBefore: number;
+  peakAfter: number;
+  gainDb: number;
+  eq: EqSettings;
+  comp: CompSettings;
+  reverb: number;
+  pitchStrength: number;
+  pitchCents: number;
+  notes: string[];
+}
+
+export type AIStatus = {
+  running: boolean;
+  progress: number;
+  step: string;
+  result: AIResult | null;
+};
+
+export interface StudioState {
+  bpm: number;
+  beatsPerBar: number;
+  length: number;
+  tracks: Track[];
+  master: MasterSettings;
+  metronome: boolean;
+  metronomeVolume: number;
+  mixBalance: number; // -1 = MR only, +1 = vocal only, 0 = balanced
+  playhead: number;
+  isPlaying: boolean;
+  isRecording: boolean;
+  monitor: boolean;
+  selectedTrackId: string | null;
+  selectedClipId: string | null;
+  zoom: number; // pixels per second
+  ai: AIStatus;
+  library: ExportItem[];
+  rendering: { running: boolean; mode: 'mix' | 'master' | null; progress: number };
+  assets: AssetMeta[];
+  toast: { id: number; text: string; kind: 'info' | 'ok' | 'err' } | null;
+  helpOpen: boolean;
+  inputLevel: number;
+  engineReady: boolean;
+  pattern: PatternState;
+  api: ApiSettings;
+  apiOpen: boolean;
+  pitchInfo: PitchInfo;
+  externalBusy: boolean;
+  lyrics: LyricsState;
+  view: 'studio' | 'cover';
+  mobileTab: MobileTab;
+  col4Tab: 'files' | 'lyrics';
+  cover: CoverSettings;
+  covers: CoverItem[];
+  genre: GenreState;
+  mixTab: MixTab;
+  manual: ManualState;
+}
+
+export type MobileTab = 'sources' | 'mix' | 'lyrics' | 'cover';
+
+/** Column 3 tab: automatic genre/reference help vs. manual pitch/beat/key tuning. */
+export type MixTab = 'auto' | 'manual';
+
+export type GridValue = 'off' | '1/4' | '1/8' | '1/16';
+
+export interface KeyGuess {
+  key: string;
+  scale: ScaleName;
+}
+
+export interface ManualState {
+  grid: GridValue;
+  keys: { mr: KeyGuess | null; vocal: KeyGuess | null };
+  /** last key-matching result, shown under the key controls */
+  note: string | null;
+}
+
+export type CoverMoodKey =
+  | 'dawn-ballad'
+  | 'dark-hiphop'
+  | 'lofi-jazz'
+  | 'indie-pop'
+  | 'dreamy-electronic'
+  | 'city-night'
+  | 'vintage-soul'
+  | 'minimal-white';
+
+export interface CoverTweaks {
+  offsetX: number; // % of canvas
+  offsetY: number;
+  scale: number; // 0.7..1.3
+  align: 'left' | 'center' | 'right';
+  textColor: string;
+  accent: string;
+  grain: number; // 0..1
+  vignette: number; // 0..1
+  brightness: number; // 0.7..1.3
+  contrast: number; // 0.7..1.3
+  showLyric: boolean;
+}
+
+export interface CoverSettings {
+  title: string;
+  artist: string;
+  mood: CoverMoodKey;
+  useLyrics: boolean;
+  lyricLine: string;
+  seed: number;
+  selected: number;
+  tweaks: CoverTweaks;
+}
+
+export interface CoverItem {
+  id: string;
+  name: string;
+  url: string;
+  createdAt: number;
+  width: number;
+  height: number;
+  mood: CoverMoodKey;
+  variant: number;
+  title: string;
+  artist: string;
+  size: number;
+}
+
+export interface LyricsState {
+  text: string;
+  fontSize: number;
+  autoScroll: boolean;
+  mode: 'edit' | 'view';
+}
+
+export interface PitchInfo {
+  status: 'idle' | 'running' | 'done';
+  key: string | null;
+  scale: ScaleName | null;
+  cents: number;
+  voiced: number;
+  notes: number;
+}
+
+export interface AssetMeta {
+  id: string;
+  bufferId: string;
+  name: string;
+  duration: number;
+  sampleRate: number;
+  channels: number;
+  kind: 'mr' | 'test' | 'upload';
+  createdAt: number;
+}
+
+export interface TakeMeta {
+  id: string; // clip id
+  clipId: string;
+  trackId: string;
+  name: string;
+  duration: number;
+  createdAt: number;
+  layer: number;
+  virtual: boolean;
+}
+
+export type InstrumentKind = 'piano' | 'pad' | 'drums';
+
+export interface PatternState {
+  instrument: InstrumentKind;
+  /** rows x 16 steps */
+  steps: boolean[][];
+}
+
+/** Minimal project shape the audio engine needs (keeps engine free of UI state). */
+export interface EngineProject {
+  bpm: number;
+  beatsPerBar: number;
+  length: number;
+  tracks: Track[];
+  master: MasterSettings;
+  metronome: boolean;
+  metronomeVolume: number;
+}
+
+export interface MeterData {
+  peakDb: number;
+  rmsDb: number;
+  lufs: number;
+}

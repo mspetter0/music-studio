@@ -1,0 +1,7 @@
+node_modules/
+dist/
+screenshots/
+test/fixtures/*.wav
+test/last-*.json
+*.log
+.DS_Store
