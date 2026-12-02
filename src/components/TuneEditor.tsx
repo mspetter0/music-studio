@@ -1,0 +1,847 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { actions, useStudio } from '../store';
+import { engine } from '../audio/engine';
+import { NOTE_NAMES } from '../audio/analysis';
+import {
+  analyzeTune,
+  BLOB_PALETTE,
+  keyPc,
+  midiToLabel,
+  perfectTune,
+  snapToScale,
+  type TuneAnalysis,
+} from '../audio/tune';
+import type { Clip, ScaleName, TuneNote } from '../types';
+
+/* ---------------------------------------------------------------- geometry */
+
+const MIDI_LOW = 48; // C3
+const MIDI_HIGH = 83; // B5
+const ROWS = MIDI_HIGH - MIDI_LOW + 1;
+const KEY_W = 62;
+const RULER_H = 26;
+const PPS_MIN = 24;
+const PPS_MAX = 280;
+const ROW_MIN = 11;
+const ROW_MAX = 34;
+const EDGE_PX = 7;
+
+type DragMode = 'move' | 'resize-l' | 'resize-r';
+
+interface DragState {
+  mode: DragMode;
+  noteId: string;
+  x: number;
+  y: number;
+  orig: TuneNote;
+}
+
+interface Tip {
+  x: number;
+  y: number;
+  text: string;
+}
+
+const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
+
+/** Analysis is deterministic per buffer, so the result is reused between openings. */
+const analysisCache = new Map<string, TuneAnalysis>();
+
+function rgba(hex: string, a: number): string {
+  const h = hex.replace('#', '');
+  return `rgba(${parseInt(h.slice(0, 2), 16)},${parseInt(h.slice(2, 4), 16)},${parseInt(h.slice(4, 6), 16)},${a})`;
+}
+
+/* ------------------------------------------------------------------ editor */
+
+/**
+ * Melodyne / Waves Tune style graphic pitch editor: piano-roll canvas with the vocal waveform
+ * behind it, one coloured blob per syllable, the real pitch contour drawn on top, and direct
+ * mouse / touch editing (drag up-down = pitch, drag edges = syllable length, double click = snap).
+ * Edits are written to `clip.tuneNotes`, which the AudioWorklet curve and the WAV render read.
+ */
+export function TuneEditor() {
+  const state = useStudio();
+  const { tune } = state;
+  const clip = useMemo(() => {
+    if (!tune.clipId) return null;
+    for (const t of state.tracks) {
+      const c = t.clips.find((x) => x.id === tune.clipId);
+      if (c) return { clip: c, track: t };
+    }
+    return null;
+  }, [state.tracks, tune.clipId]);
+
+  const [notes, setNotes] = useState<TuneNote[]>([]);
+  const [pps, setPps] = useState(96);
+  const [rowH, setRowH] = useState(17);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [hoverId, setHoverId] = useState<string | null>(null);
+  const [drag, setDrag] = useState<DragState | null>(null);
+  const [tip, setTip] = useState<Tip | null>(null);
+  const [message, setMessage] = useState<string>('');
+  const [keyRoot, setKeyRoot] = useState(state.master.pitch.key);
+  const [scale, setScale] = useState<ScaleName>(state.master.pitch.scale);
+  const [analysis, setAnalysis] = useState<TuneAnalysis | null>(null);
+
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const gridRef = useRef<HTMLDivElement>(null);
+  const baseRef = useRef<HTMLCanvasElement>(null);
+  const overlayRef = useRef<HTMLCanvasElement>(null);
+  const loadedFor = useRef<string | null>(null);
+  const notesRef = useRef<TuneNote[]>([]);
+  notesRef.current = notes;
+
+  const speed = clip ? clip.clip.speed ?? 1 : 1;
+  const duration = clip ? Math.max(0.2, clip.clip.duration) : 1;
+  const width = Math.round(KEY_W + Math.max(300, duration * pps));
+  const height = Math.round(RULER_H + ROWS * rowH);
+
+  const xOf = useCallback((t: number) => KEY_W + t * pps, [pps]);
+  const yOf = useCallback((midi: number) => RULER_H + (MIDI_HIGH - midi + 0.5) * rowH, [rowH]);
+
+  /* --------------------------------------------------------------- analyse */
+
+  useEffect(() => {
+    if (!tune.open) {
+      loadedFor.current = null;
+      return;
+    }
+    if (!clip || loadedFor.current === clip.clip.id) return;
+    loadedFor.current = clip.clip.id;
+    const buffer = engine.getBuffer(clip.clip.bufferId);
+    if (!buffer) {
+      actions.setTuneStatus('error', '원본 오디오를 찾을 수 없습니다.');
+      return;
+    }
+    const saved = clip.clip.tuneNotes;
+    if (saved && saved.length) {
+      setNotes(saved.map((n) => ({ ...n, curve: [...n.curve] })));
+      setMessage(`저장된 튠 편집을 불러왔습니다 · 음절 ${saved.length}개`);
+      actions.setTuneStatus('ready');
+      setAnalysis(analysisCache.get(clip.clip.bufferId) ?? null);
+      return;
+    }
+    const cached = analysisCache.get(clip.clip.bufferId);
+    if (cached) {
+      setNotes(cached.notes.map((n) => ({ ...n, curve: [...n.curve] })));
+      setAnalysis(cached);
+      actions.setTuneStatus('ready');
+      setMessage(`음절 ${cached.notes.length}개를 분석했습니다 · 원음 흔들림 평균 ±${cached.meanAbsCents.toFixed(0)}¢`);
+      return;
+    }
+    actions.setTuneStatus('analyzing', '오디오를 읽고 음절을 나누는 중…');
+    const id = window.setTimeout(() => {
+      try {
+        const result = analyzeTune(buffer, clip.clip.speed ?? 1);
+        analysisCache.set(clip.clip.bufferId, result);
+        setAnalysis(result);
+        setNotes(result.notes.map((n) => ({ ...n, curve: [...n.curve] })));
+        actions.setTuneStatus(result.notes.length ? 'ready' : 'empty');
+        setMessage(
+          result.notes.length
+            ? `음절 ${result.notes.length}개를 찾았습니다 · 원음 흔들림 평균 ±${result.meanAbsCents.toFixed(0)}¢`
+            : '이 오디오에서는 음절을 찾지 못했습니다. 피치가 있는 보컬 테이크로 열어 주세요.',
+        );
+      } catch (err) {
+        actions.setTuneStatus('error', (err as Error).message);
+      }
+    }, 40);
+    return () => window.clearTimeout(id);
+  }, [tune.open, clip]);
+
+  /* default zoom fits the clip into the viewport height/width reasonably */
+  useEffect(() => {
+    if (!tune.open || !clip) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    const fit = (el.clientWidth - KEY_W - 24) / Math.max(1, duration);
+    setPps(clamp(fit, 26, 150));
+    const fitRows = Math.floor((el.clientHeight - RULER_H - 10) / ROWS);
+    setRowH(clamp(fitRows, 14, 22));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tune.open, tune.clipId]);
+
+  /* keyboard: space = play/stop, esc = close */
+  useEffect(() => {
+    if (!tune.open) return;
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      const tag = t?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        e.stopPropagation();
+        actions.togglePlay();
+      } else if (e.key === 'Escape') {
+        actions.closeTuneEditor();
+      } else if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (selectedId) {
+          e.preventDefault();
+          const next = notesRef.current.map((n) =>
+            n.id === selectedId ? { ...n, semis: 0, cents: 0 } : n,
+          );
+          setNotes(next);
+          if (clip) actions.setTuneNotes(clip.clip.id, next);
+          setSelectedId(null);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [tune.open, selectedId, clip]);
+
+  /* ---------------------------------------------------------------- drawing */
+
+  const drawBase = useCallback(() => {
+    const c = baseRef.current;
+    if (!c) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    if (c.width !== Math.floor(width * dpr) || c.height !== Math.floor(height * dpr)) {
+      c.width = Math.floor(width * dpr);
+      c.height = Math.floor(height * dpr);
+    }
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+
+    /* rows — white / black piano keys */
+    const blackPcs = new Set([1, 3, 6, 8, 10]);
+    for (let row = 0; row < ROWS; row++) {
+      const midi = MIDI_HIGH - row;
+      const y = RULER_H + row * rowH;
+      const pc = ((midi % 12) + 12) % 12;
+      const isC = pc === 0;
+      ctx.fillStyle = blackPcs.has(pc) ? '#080c11' : '#0d141b';
+      ctx.fillRect(KEY_W, y, width - KEY_W, rowH);
+      if (isC) {
+        ctx.fillStyle = 'rgba(34,211,238,0.05)';
+        ctx.fillRect(KEY_W, y, width - KEY_W, rowH);
+      }
+      ctx.fillStyle = isC ? 'rgba(148,190,210,0.30)' : blackPcs.has(pc) ? 'rgba(120,140,160,0.09)' : 'rgba(120,140,160,0.16)';
+      ctx.fillRect(KEY_W, Math.round(y + rowH) - 1, width - KEY_W, 1);
+    }
+
+    /* waveform of the take, behind the blobs */
+    const buffer = clip ? engine.getBuffer(clip.clip.bufferId) : null;
+    const peaks = clip ? engine.getPeaks(clip.clip.bufferId, 1600) : null;
+    if (buffer && peaks && clip) {
+      const mid = RULER_H + ROWS * rowH * 0.78;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(KEY_W, RULER_H, width - KEY_W, height - RULER_H);
+      ctx.clip();
+      ctx.fillStyle = 'rgba(148,163,184,0.34)';
+      const pxStart = KEY_W;
+      const pxEnd = width;
+      const total = buffer.duration;
+      const p0 = (clip.clip.offset / total) * (peaks.length / 2);
+      const p1 = ((clip.clip.offset + clip.clip.duration * speed) / total) * (peaks.length / 2);
+      let loudest = 0.001;
+      for (let i = Math.floor(p0); i < Math.min(peaks.length / 2, Math.ceil(p1)); i++) {
+        loudest = Math.max(loudest, Math.abs(peaks[i * 2]), Math.abs(peaks[i * 2 + 1]));
+      }
+      const amp = Math.min(220, (Math.min(height * 0.17, 68) / Math.max(0.12, loudest)) * 0.85);
+      for (let px = pxStart; px < pxEnd; px += 1) {
+        const idx = Math.floor(p0 + ((p1 - p0) * (px - pxStart)) / Math.max(1, pxEnd - pxStart));
+        const i = Math.max(0, Math.min(peaks.length / 2 - 1, idx));
+        const top = mid - peaks[i * 2 + 1] * amp;
+        const bottom = mid - peaks[i * 2] * amp;
+        ctx.fillRect(px, top, 1, Math.max(3, bottom - top));
+      }
+      ctx.restore();
+    }
+
+    /* time grid: bars + beats */
+    const bar = (60 / state.bpm) * state.beatsPerBar;
+    const beat = 60 / state.bpm;
+    ctx.font = '9px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.textBaseline = 'middle';
+    for (let t = 0, b = 1; t <= duration + 0.001; t += bar, b++) {
+      const x = Math.round(xOf(t)) + 0.5;
+      ctx.strokeStyle = 'rgba(148,163,184,0.30)';
+      ctx.beginPath();
+      ctx.moveTo(x, RULER_H);
+      ctx.lineTo(x, height);
+      ctx.stroke();
+      ctx.fillStyle = '#6f8199';
+      ctx.fillText(`마디 ${b}`, x + 4, 8);
+      if (pps >= 60) {
+        for (let k = 1; k < state.beatsPerBar; k++) {
+          const bx = Math.round(xOf(t + k * beat)) + 0.5;
+          ctx.strokeStyle = 'rgba(148,163,184,0.11)';
+          ctx.beginPath();
+          ctx.moveTo(bx, RULER_H);
+          ctx.lineTo(bx, height);
+          ctx.stroke();
+        }
+      }
+      if (pps >= 46) {
+        ctx.fillStyle = 'rgba(111,129,153,0.55)';
+        ctx.font = '8px ui-monospace, monospace';
+        ctx.fillText(`${t.toFixed(1)}s`, x + 4, RULER_H - 6);
+        ctx.font = '9px ui-monospace, SFMono-Regular, Menlo, monospace';
+      }
+    }
+    ctx.strokeStyle = 'rgba(148,163,184,0.34)';
+    ctx.beginPath();
+    ctx.moveTo(KEY_W, RULER_H + 0.5);
+    ctx.lineTo(width, RULER_H + 0.5);
+    ctx.stroke();
+
+    /* keyboard header */
+    ctx.fillStyle = '#0a1017';
+    ctx.fillRect(0, RULER_H, KEY_W, height - RULER_H);
+    for (let row = 0; row < ROWS; row++) {
+      const midi = MIDI_HIGH - row;
+      const y = RULER_H + row * rowH;
+      const pc = ((midi % 12) + 12) % 12;
+      const black = blackPcs.has(pc);
+      const isC = pc === 0;
+      ctx.fillStyle = black ? '#141c25' : isC ? '#dbe7f3' : '#c2d0de';
+      ctx.fillRect(2, y + 0.5, KEY_W - 8, rowH - 1);
+      ctx.strokeStyle = 'rgba(8,12,17,0.6)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(2.5, y + 0.5, KEY_W - 9, rowH - 1);
+      if (rowH >= 14 || isC) {
+        ctx.fillStyle = black ? '#93a6ba' : '#21303f';
+        ctx.font = `${isC ? 700 : 500} ${Math.min(10, rowH - 3)}px ui-monospace, monospace`;
+        ctx.fillText(`${NOTE_NAMES[pc]}${Math.floor(midi / 12) - 1}`, 6, y + rowH / 2 + 0.5);
+      }
+    }
+    ctx.fillStyle = '#0a1017';
+    ctx.fillRect(0, 0, KEY_W, RULER_H);
+    ctx.fillStyle = '#7c8b9e';
+    ctx.font = '8px ui-monospace, monospace';
+    ctx.fillText('KEY', 6, RULER_H / 2);
+    ctx.fillRect(KEY_W - 2, RULER_H, 2, height - RULER_H);
+
+    /* pitch contour + blobs */
+    const off = (n: TuneNote) => n.semis * 100 + n.cents;
+    const ordered = [...notes].sort((a, b) => a.start - b.start);
+
+    // connector lines between neighbouring syllables (the vocal glide)
+    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = 'rgba(8,12,17,0.85)';
+    for (let i = 1; i < ordered.length; i++) {
+      const prev = ordered[i - 1];
+      const next = ordered[i];
+      if (next.start - prev.end > 0.18 || !prev.curve.length || !next.curve.length) continue;
+      const a = prev.curve[prev.curve.length - 1];
+      const b = next.curve[0];
+      ctx.beginPath();
+      ctx.moveTo(xOf(a.t), yOf(a.midi + off(prev) / 100));
+      ctx.lineTo(xOf(b.t), yOf(b.midi + off(next) / 100));
+      ctx.stroke();
+    }
+
+    for (const n of ordered) {
+      const x1 = xOf(n.start);
+      const x2 = xOf(n.end);
+      const w = Math.max(6, x2 - x1);
+      const pal = BLOB_PALETTE[n.color % BLOB_PALETTE.length];
+      const displayMidi = n.midi + off(n) / 100;
+      const bh = Math.max(8, Math.min(rowH - 1, rowH * 0.88));
+      const cy = yOf(displayMidi);
+      const top = cy - bh / 2;
+      const isSel = n.id === selectedId;
+      const isHover = n.id === hoverId;
+
+      const grad = ctx.createLinearGradient(0, top, 0, top + bh);
+      grad.addColorStop(0, rgba(pal.fill, 0.98));
+      grad.addColorStop(0.55, rgba(pal.fill, 0.9));
+      grad.addColorStop(1, rgba(pal.edge, 0.92));
+      roundRect(ctx, x1 + 0.5, top, w, bh, Math.min(5, bh / 2.4));
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.strokeStyle = isSel ? '#ffffff' : isHover ? rgba(pal.edge, 1) : rgba(pal.edge, 0.9);
+      ctx.lineWidth = isSel ? 2 : 1;
+      ctx.stroke();
+      // glossy top highlight
+      ctx.fillStyle = 'rgba(255,255,255,0.28)';
+      roundRect(ctx, x1 + 1.5, top + 1, w - 3, Math.max(1.5, bh * 0.24), Math.min(3, bh / 3));
+      ctx.fill();
+
+      if (w > 30 && rowH >= 13) {
+        ctx.fillStyle = paletteInk(n.color);
+        ctx.font = `600 ${Math.min(9, bh - 3)}px ui-monospace, monospace`;
+        ctx.textBaseline = 'middle';
+        const label = midiToLabel(displayMidi);
+        ctx.fillText(label, x1 + 5, top + bh / 2 + 0.5);
+      }
+
+      // original pitch of the selected blob (dashed ghost) so the shift is visible
+      if (isSel && (n.semis !== 0 || n.cents !== 0)) {
+        ctx.save();
+        ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = 'rgba(226,238,250,0.35)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        n.curve.forEach((p, i) => {
+          const x = xOf(p.t);
+          const y = yOf(p.midi);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // the real pitch contour of the syllable
+      if (n.curve.length > 1) {
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        n.curve.forEach((p, i) => {
+          const x = xOf(p.t);
+          const y = yOf(p.midi + off(n) / 100);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+        ctx.lineWidth = 3;
+        ctx.stroke();
+        ctx.strokeStyle = '#0a0f14';
+        ctx.lineWidth = 1.7;
+        ctx.stroke();
+      }
+    }
+
+    /* playhead area shading of the selected clip is not needed; keep the canvas clean */
+    ctx.fillStyle = 'rgba(226,238,250,0.35)';
+    ctx.font = '8px ui-monospace, monospace';
+    ctx.fillText(`${midiToLabel(MIDI_HIGH)} ↑`, KEY_W + 6, height - 8);
+  }, [notes, selectedId, hoverId, pps, rowH, width, height, xOf, yOf, clip, speed, state.bpm, state.beatsPerBar]);
+
+  useEffect(() => {
+    drawBase();
+  }, [drawBase]);
+
+  /* playhead layer */
+  const drawOverlay = useCallback(() => {
+    const c = overlayRef.current;
+    if (!c) return;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    if (c.width !== Math.floor(width * dpr) || c.height !== Math.floor(height * dpr)) {
+      c.width = Math.floor(width * dpr);
+      c.height = Math.floor(height * dpr);
+    }
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    if (!clip) return;
+    const local = state.playhead - clip.clip.start;
+    if (local < -0.01 || local > duration + 0.05) return;
+    const x = Math.round(xOf(clamp(local, 0, duration))) + 0.5;
+    ctx.strokeStyle = 'rgba(248,113,113,0.92)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(x, RULER_H);
+    ctx.lineTo(x, height);
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(248,113,113,0.95)';
+    ctx.beginPath();
+    ctx.moveTo(x - 5, RULER_H);
+    ctx.lineTo(x + 5, RULER_H);
+    ctx.lineTo(x, RULER_H + 7);
+    ctx.closePath();
+    ctx.fill();
+  }, [state.playhead, clip, duration, xOf, width, height]);
+
+  useEffect(() => {
+    drawOverlay();
+  }, [drawOverlay]);
+
+  /* follow the playhead while playing */
+  useEffect(() => {
+    if (!state.isPlaying || !clip) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    const local = state.playhead - clip.clip.start;
+    if (local < 0 || local > duration) return;
+    const x = xOf(local);
+    const left = el.scrollLeft + KEY_W;
+    const right = el.scrollLeft + el.clientWidth;
+    if (x < left + 40 || x > right - 60) {
+      el.scrollLeft = Math.max(0, x - KEY_W - 40);
+    }
+  }, [state.playhead, state.isPlaying, clip, duration, xOf]);
+
+  /* ------------------------------------------------------------- interaction */
+
+  const hitTest = (x: number, y: number): TuneNote | null => {
+    let best: TuneNote | null = null;
+    for (const n of notes) {
+      const x1 = xOf(n.start);
+      const x2 = xOf(n.end);
+      if (x < x1 - EDGE_PX || x > x2 + EDGE_PX) continue;
+      const cy = yOf(n.midi + (n.semis * 100 + n.cents) / 100);
+      const half = Math.max(rowH * 0.62, 9);
+      if (Math.abs(y - cy) > half) continue;
+      best = n;
+    }
+    return best;
+  };
+
+  const localPoint = (e: React.PointerEvent | React.MouseEvent) => {
+    const rect = gridRef.current?.getBoundingClientRect();
+    if (!rect) return { x: 0, y: 0 };
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  };
+
+  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!clip) return;
+    const { x, y } = localPoint(e);
+    if (x < KEY_W) return;
+    const hit = hitTest(x, y);
+    if (!hit) {
+      setSelectedId(null);
+      actions.setPlayhead(clip.clip.start + clamp((x - KEY_W) / pps, 0, duration));
+      return;
+    }
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    const dxL = Math.abs(x - xOf(hit.start));
+    const dxR = Math.abs(x - xOf(hit.end));
+    const mode: DragMode = Math.min(dxL, dxR) <= EDGE_PX ? (dxL <= dxR ? 'resize-l' : 'resize-r') : 'move';
+    setSelectedId(hit.id);
+    setDrag({ mode, noteId: hit.id, x, y, orig: { ...hit } });
+    if (mode !== 'move') setMessage(`${midiToLabel(hit.midi)} 음절 길이 조절 · ${hit.start.toFixed(2)}–${hit.end.toFixed(2)}s`);
+  };
+
+  const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const { x, y } = localPoint(e);
+    if (!drag) {
+      if (x < KEY_W) {
+        setHoverId(null);
+        return;
+      }
+      const hit = hitTest(x, y);
+      setHoverId(hit?.id ?? null);
+      return;
+    }
+    const orig = drag.orig;
+    if (drag.mode === 'move') {
+      const fine = e.altKey || e.shiftKey;
+      const rawSemis = (drag.y - y) / rowH;
+      const baseCents = orig.semis * 100 + orig.cents;
+      const deltaCents = fine ? Math.round((rawSemis * 100) / 5) * 5 : Math.round(rawSemis) * 100;
+      const total = clamp(baseCents + deltaCents, -2400, 2400);
+      const semis = Math.trunc(total / 100);
+      const cents = total - semis * 100;
+      const shownBefore = orig.midi + baseCents / 100;
+      const shownAfter = orig.midi + total / 100;
+      const next = notesRef.current.map((n) => (n.id === orig.id ? { ...n, semis, cents } : n));
+      setNotes(next);
+      setTip({
+        x: x + 14,
+        y: y - 12,
+        text: `${deltaCents >= 0 ? '+' : ''}${(total - baseCents) / 100} 반음 · ${midiToLabel(shownBefore)} → ${midiToLabel(shownAfter)}${
+          fine ? ` (${cents >= 0 ? '+' : ''}${cents}¢)` : ''
+        }`,
+      });
+      setMessage(`${midiToLabel(shownAfter)} · ${semis >= 0 ? '+' : ''}${semis}st ${cents >= 0 ? '+' : ''}${cents}¢`);
+    } else {
+      const dt = (x - drag.x) / pps;
+      let start = orig.start;
+      let end = orig.end;
+      if (drag.mode === 'resize-l') start = clamp(orig.start + dt, 0, orig.end - 0.06);
+      else end = clamp(orig.end + dt, orig.start + 0.06, duration);
+      const next = notesRef.current.map((n) => (n.id === orig.id ? { ...n, start, end } : n));
+      setNotes(next);
+      setTip({ x: x + 14, y: y - 12, text: `${midiToLabel(orig.midi)} 음절 ${(end - start).toFixed(2)}초` });
+      setMessage(`음절 길이 ${start.toFixed(2)}–${end.toFixed(2)}s`);
+    }
+  };
+
+  const finishDrag = () => {
+    if (!drag) return;
+    setDrag(null);
+    setTip(null);
+    if (clip) actions.setTuneNotes(clip.clip.id, notesRef.current);
+  };
+
+  const onDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!clip) return;
+    const { x, y } = localPoint(e);
+    const hit = hitTest(x, y);
+    if (!hit) return;
+    const snapped = perfectTune(hit);
+    const before = hit.midi + (hit.semis * 100 + hit.cents) / 100;
+    const next = notesRef.current.map((n) => (n.id === hit.id ? { ...n, ...snapped } : n));
+    setNotes(next);
+    setSelectedId(hit.id);
+    setMessage(`${midiToLabel(before)} → ${midiToLabel(hit.midi + (snapped.semis * 100 + snapped.cents) / 100)} · 완벽한 정음으로 스냅`);
+    setTip(null);
+    actions.setTuneNotes(clip.clip.id, next);
+  };
+
+  /* ------------------------------------------------------------- commands */
+
+  const autoTuneAll = () => {
+    if (!clip) return;
+    const pc = keyPc(keyRoot);
+    const next = notesRef.current.map((n) => ({ ...n, ...snapToScale(n, pc, scale) }));
+    setNotes(next);
+    actions.setTuneNotes(clip.clip.id, next);
+    actions.setTuneStatus('ready');
+    const label = `${keyRoot} ${scale === 'major' ? '장조' : scale === 'minor' ? '단조' : '펜타토닉'}`;
+    setMessage(`${next.length}개 음절을 ${label} 스케일 정음으로 맞췄습니다`);
+    actions.toast(`${label} 스케일로 전체 튠 완료 · 재생하면 바로 반영됩니다`, 'ok');
+  };
+
+  const resetAll = () => {
+    if (!clip) return;
+    const next = notesRef.current.map((n) => ({ ...n, semis: 0, cents: 0 }));
+    setNotes(next);
+    actions.setTuneNotes(clip.clip.id, next);
+    setMessage('모든 음절을 원래 피치로 되돌렸습니다');
+    actions.toast('튠을 초기화했습니다 · 원래 보컬 피치로 재생됩니다', 'info');
+  };
+
+  const zoomX = (factor: number) => setPps((p) => clamp(Math.round(p * factor), PPS_MIN, PPS_MAX));
+  const zoomY = (delta: number) => setRowH((r) => clamp(r + delta, ROW_MIN, ROW_MAX));
+
+  /* metrics for the status bar + automated tests */
+  const driftBefore = analysis ? analysis.meanAbsCents : null;
+  const driftAfter = useMemo(() => {
+    if (!notes.length) return null;
+    let sum = 0;
+    notes.forEach((n) => {
+      const shown = n.midi + (n.semis * 100 + n.cents) / 100;
+      sum += Math.abs(shown - Math.round(shown)) * 100;
+    });
+    return sum / notes.length;
+  }, [notes]);
+
+  const selected = notes.find((n) => n.id === selectedId) ?? null;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    (window as unknown as { __tuneDebug?: unknown }).__tuneDebug = {
+      open: tune.open,
+      clipId: clip?.clip.id ?? null,
+      duration,
+      pps,
+      rowH,
+      width,
+      height,
+      keyWidth: KEY_W,
+      rulerH: RULER_H,
+      driftBefore,
+      driftAfter,
+      notes: notes.map((n) => {
+        const shown = n.midi + (n.semis * 100 + n.cents) / 100;
+        return {
+          id: n.id,
+          start: n.start,
+          end: n.end,
+          midi: n.midi,
+          semis: n.semis,
+          cents: n.cents,
+          displayed: shown,
+          x: xOf((n.start + n.end) / 2),
+          y: yOf(shown),
+          w: xOf(n.end) - xOf(n.start),
+          label: midiToLabel(shown),
+        };
+      }),
+    };
+  }, [tune.open, clip, notes, pps, rowH, width, height, driftBefore, driftAfter, xOf, yOf, duration]);
+
+  if (!tune.open) return null;
+
+  if (!clip) {
+    return (
+      <div className="tune-backdrop" onMouseDown={() => actions.closeTuneEditor()}>
+        <div className="tune-panel small" onMouseDown={(e) => e.stopPropagation()}>
+          <header className="tune-head">
+            <div className="tune-title">
+              <span className="tune-mark">🎹</span>
+              <div>
+                <b>멜로다인 튠 에디터</b>
+                <em>GRAPHIC PITCH EDITOR</em>
+              </div>
+            </div>
+            <button className="icon-btn" type="button" onClick={() => actions.closeTuneEditor()} aria-label="닫기">
+              ✕
+            </button>
+          </header>
+          <div className="tune-empty">
+            <p>튠할 보컬 클립이 없습니다. 1번 칼럼에서 MR·보컬을 올리거나 ‘가상 마이크로 테이크’를 만든 뒤 클립을 선택해 주세요.</p>
+            <button className="mini-btn" type="button" onClick={() => actions.closeTuneEditor()}>
+              닫기
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const busy = tune.status === 'analyzing';
+
+  return (
+    <div className="tune-backdrop" onMouseDown={(e) => e.target === e.currentTarget && actions.closeTuneEditor()}>
+      <div className="tune-panel" role="dialog" aria-label="멜로다인 튠 에디터">
+        <header className="tune-head">
+          <div className="tune-title">
+            <span className="tune-mark">🎹</span>
+            <div>
+              <b>멜로다인 튠 에디터</b>
+              <em>GRAPHIC PITCH EDITOR</em>
+            </div>
+          </div>
+          <div className="tune-target">
+            <span className="tune-target-track" style={{ borderColor: clip.track.color, color: clip.track.color }}>
+              {clip.track.name}
+            </span>
+            <span className="tune-target-clip">{clip.clip.name}</span>
+            <span className="tune-target-len">{clip.clip.duration.toFixed(2)}s</span>
+          </div>
+          <button className="icon-btn" type="button" data-test="tune-close" onClick={() => actions.closeTuneEditor()} aria-label="닫기">
+            ✕
+          </button>
+        </header>
+
+        <div className="tune-toolbar">
+          <button className="tune-btn primary" type="button" data-test="tune-autotune" onClick={autoTuneAll} disabled={!notes.length}>
+            ✨ 전체 정음 스냅
+          </button>
+          <div className="tune-scale">
+            <span className="tune-scale-label">스케일</span>
+            <select
+              className="key-select"
+              data-test="tune-key"
+              value={keyRoot}
+              aria-label="루트 키"
+              onChange={(e) => setKeyRoot(e.target.value)}
+            >
+              {NOTE_NAMES.map((k) => (
+                <option key={k} value={k}>
+                  {k}
+                </option>
+              ))}
+            </select>
+            <select
+              className="key-select"
+              data-test="tune-scale"
+              value={scale}
+              aria-label="스케일"
+              onChange={(e) => setScale(e.target.value as ScaleName)}
+            >
+              <option value="major">장조 Major</option>
+              <option value="minor">단조 Minor</option>
+              <option value="pentatonic">펜타토닉 Pentatonic</option>
+            </select>
+          </div>
+          <button className="tune-btn" type="button" data-test="tune-reset" onClick={resetAll} disabled={!notes.length}>
+            ↺ 초기화
+          </button>
+          <div className="tune-zoom">
+            <span>줌</span>
+            <button className="tune-btn tiny" type="button" data-test="tune-zoom-x-out" onClick={() => zoomX(1 / 1.4)} aria-label="가로 축소">
+              −
+            </button>
+            <span className="tune-zoom-val" data-test="tune-zoom-val">
+              ×{(pps / 96).toFixed(1)}
+            </span>
+            <button className="tune-btn tiny" type="button" data-test="tune-zoom-x-in" onClick={() => zoomX(1.4)} aria-label="가로 확대">
+              +
+            </button>
+            <span className="tune-zoom-sep">/</span>
+            <button className="tune-btn tiny" type="button" data-test="tune-zoom-y-out" onClick={() => zoomY(-2)} aria-label="세로 축소">
+              ↕−
+            </button>
+            <button className="tune-btn tiny" type="button" data-test="tune-zoom-y-in" onClick={() => zoomY(2)} aria-label="세로 확대">
+              ↕+
+            </button>
+          </div>
+          <button
+            className={`tune-btn play ${state.isPlaying ? 'on' : ''}`}
+            type="button"
+            data-test="tune-play"
+            onClick={() => actions.togglePlay()}
+          >
+            {state.isPlaying ? '⏸ 정지' : '▶ 재생'}
+          </button>
+          <span className="tune-hint">블록 드래그 · 더블클릭 정음 · 양 끝 길이 · Space 재생</span>
+        </div>
+
+        <div className="tune-stage">
+          <div className="tune-scroll" ref={scrollRef}>
+            <div
+              className="tune-grid"
+              ref={gridRef}
+              style={{ width, height }}
+              data-test="tune-grid"
+              onPointerDown={onPointerDown}
+              onPointerMove={onPointerMove}
+              onPointerUp={finishDrag}
+              onPointerCancel={finishDrag}
+              onDoubleClick={onDoubleClick}
+              onPointerLeave={() => !drag && setHoverId(null)}
+            >
+              <canvas ref={baseRef} className="tune-canvas base" style={{ width, height }} />
+              <canvas ref={overlayRef} className="tune-canvas overlay" style={{ width, height }} />
+              {tip && (
+                <div className="tune-tip" data-test="tune-drag-tip" style={{ left: tip.x, top: tip.y }}>
+                  {tip.text}
+                </div>
+              )}
+              {busy && <div className="tune-loading">음절을 분석하는 중…</div>}
+            </div>
+          </div>
+        </div>
+
+        <footer className="tune-status">
+          <span className="tune-chip" data-test="tune-note-count">
+            블록 <b>{notes.length}</b>개
+          </span>
+          <span className="tune-chip" data-test="tune-selected">
+            {selected
+              ? `${midiToLabel(selected.midi + (selected.semis * 100 + selected.cents) / 100)} · ${
+                  selected.semis !== 0 || selected.cents !== 0
+                    ? `${selected.semis >= 0 ? '+' : ''}${selected.semis}st ${selected.cents >= 0 ? '+' : ''}${selected.cents}¢`
+                    : '원음'
+                }`
+              : '블록을 선택하세요'}
+          </span>
+          <span className="tune-chip dim" data-test="tune-drift">
+            원음 흔들림 ±{driftBefore !== null ? driftBefore.toFixed(0) : '–'}¢ → 현재 ±
+            {driftAfter !== null ? driftAfter.toFixed(0) : '–'}¢
+          </span>
+          <span className="tune-chip dim" data-test="tune-scale-label">
+            {keyRoot} {scale === 'major' ? '장조' : scale === 'minor' ? '단조' : '펜타토닉'}
+          </span>
+          <span className="tune-message" data-test="tune-message">
+            {message}
+          </span>
+          <span className="tune-legend">
+            <i style={{ background: BLOB_PALETTE[0].fill }} /> 음절 블록
+            <i className="line" /> 실제 피치 커브
+          </span>
+        </footer>
+      </div>
+    </div>
+  );
+}
+
+function paletteInk(color: number): string {
+  return BLOB_PALETTE[color % BLOB_PALETTE.length].ink;
+}
+
+function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
+  const rr = Math.max(0, Math.min(r, w / 2, h / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.lineTo(x + w - rr, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+  ctx.lineTo(x + w, y + h - rr);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+  ctx.lineTo(x + rr, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+  ctx.lineTo(x, y + rr);
+  ctx.quadraticCurveTo(x, y, x + rr, y);
+  ctx.closePath();
+}

@@ -7,6 +7,7 @@ and checks UI wiring: target clip selection, cents, section offsets, nudge,
 grid snap / quantize, key detection + one-click MR↔vocal matching, reset.
 """
 import json
+import os
 import threading
 import wave
 from functools import partial
@@ -15,6 +16,8 @@ from pathlib import Path
 
 import numpy as np
 from playwright.sync_api import sync_playwright
+
+BROWSER_LIB = "/workspace/tools/syslibs/root/usr/lib/x86_64-linux-gnu"
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
@@ -63,7 +66,7 @@ def main():
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
-            args=[
+            env={**os.environ, 'LD_LIBRARY_PATH': BROWSER_LIB}, args=[
                 "--autoplay-policy=no-user-gesture-required",
                 "--use-fake-ui-for-media-stream",
                 "--use-fake-device-for-media-stream",

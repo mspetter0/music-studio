@@ -1,8 +1,11 @@
 """Verify the deployed GitHub Pages build of STUDIO 4 (desktop + mobile)."""
 import json
+import os
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
+
+BROWSER_LIB = "/workspace/tools/syslibs/root/usr/lib/x86_64-linux-gnu"
 
 URL = "https://mspetter0.github.io/music-studio/"
 ROOT = Path("/workspace/projects/music-studio")
@@ -27,7 +30,7 @@ def watch(page):
 
 with sync_playwright() as p:
     browser = p.chromium.launch(
-        args=[
+        env={**os.environ, 'LD_LIBRARY_PATH': BROWSER_LIB}, args=[
             "--autoplay-policy=no-user-gesture-required",
             "--use-fake-ui-for-media-stream",
             "--use-fake-device-for-media-stream",
@@ -85,6 +88,30 @@ with sync_playwright() as p:
     result["steps"].append(("key badges", page.locator(".key-badges").inner_text().replace("\n", " | ")))
     page.screenshot(path=str(SHOTS / "72-pages-desktop-manual.png"))
 
+    # graphic tune editor on the deployed build
+    page.locator("[data-test=open-tune-editor]").click()
+    page.wait_for_function("() => window.__tuneDebug && window.__tuneDebug.notes.length > 0", timeout=40000)
+    page.wait_for_timeout(800)
+    dbg = page.evaluate("() => window.__tuneDebug")
+    result["steps"].append(("tune blobs", len(dbg["notes"]), page.locator("[data-test=tune-note-count]").inner_text()))
+    page.screenshot(path=str(SHOTS / "76-pages-desktop-tune.png"))
+    tbox = page.locator("[data-test=tune-grid]").bounding_box()
+    tn = dbg["notes"][1]
+    tx, ty = tbox["x"] + tn["x"], tbox["y"] + tn["y"]
+    page.mouse.move(tx, ty)
+    page.mouse.down()
+    for k in range(1, 4):
+        page.mouse.move(tx, ty - k * dbg["rowH"], steps=1)
+    page.mouse.up()
+    page.wait_for_timeout(600)
+    result["steps"].append(("tune drag", page.evaluate("() => window.__tuneDebug.notes[1]")["semis"], page.locator("[data-test=tune-selected]").inner_text()))
+    page.locator("[data-test=tune-autotune]").click()
+    page.wait_for_timeout(700)
+    result["steps"].append(("tune autotune", page.locator("[data-test=tune-message]").inner_text(), page.locator("[data-test=tune-drift]").inner_text()))
+    page.screenshot(path=str(SHOTS / "76b-pages-desktop-tune-autotune.png"))
+    page.locator("[data-test=tune-close]").click()
+    page.wait_for_timeout(400)
+
     # WAV render on the deployed build
     page.locator(".mobile-tabs").count()  # no-op for desktop
     page.get_by_text("마스터링 WAV 저장", exact=False).first.click()
@@ -120,6 +147,13 @@ with sync_playwright() as p:
     m.wait_for_timeout(500)
     result["steps"].append(("mobile manual status", m.locator(".man-status").inner_text().replace("\n", " | ")))
     m.screenshot(path=str(SHOTS / "75-pages-mobile-manual.png"))
+    m.locator("[data-test=open-tune-editor]").click()
+    m.wait_for_function("() => window.__tuneDebug && window.__tuneDebug.notes.length > 0", timeout=40000)
+    m.wait_for_timeout(900)
+    m.screenshot(path=str(SHOTS / "77-pages-mobile-tune.png"))
+    result["steps"].append(("mobile tune blobs", m.evaluate("() => window.__tuneDebug.notes.length")))
+    m.locator("[data-test=tune-close]").click()
+    m.wait_for_timeout(300)
     result["steps"].append(("mobile overflow px", m.evaluate("() => document.documentElement.scrollWidth - document.documentElement.clientWidth")))
     result["steps"].append(("mobile errors", len(result["errors"])))
     mctx.close()

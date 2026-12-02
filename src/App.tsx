@@ -9,6 +9,7 @@ import { Column4 } from './components/Column4';
 import { ApiModal, HelpModal } from './components/ApiModal';
 import { CoverStudio } from './components/CoverStudio';
 import { MobileStudio } from './components/MobileStudio';
+import { TuneEditor } from './components/TuneEditor';
 
 function useMediaQuery(query: string): boolean {
   const [matches, setMatches] = useState(() => (typeof window !== 'undefined' ? window.matchMedia(query).matches : false));
@@ -119,6 +120,7 @@ export default function App() {
 
       <ApiModal />
       <HelpModal />
+      <TuneEditor />
       {state.toast && <div className={`toast ${state.toast.kind}`}>{state.toast.text}</div>}
     </div>
   );

@@ -63,6 +63,8 @@ import type {
   Track,
   TrackFx,
   TrackKind,
+  TuneEditorState,
+  TuneNote,
 } from './types';
 
 const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
@@ -250,6 +252,7 @@ function initialState(): StudioState {
     },
     mixTab: 'auto',
     manual: { grid: '1/8', keys: { mr: null, vocal: null }, note: null },
+    tune: { open: false, clipId: null, status: 'idle', step: '' },
   };
 }
 
@@ -525,18 +528,21 @@ class StudioStore {
     this.toast(`${name} 트랙을 추가했습니다.`, 'ok');
   }
 
-  async uploadFiles(files: FileList | File[]) {
+  async uploadFiles(files: FileList | File[], kind: 'mr' | 'vocal' = 'mr') {
     const list = Array.from(files);
     if (!list.length) return;
-    this.toast('오디오 파일을 불러오는 중…', 'info');
+    this.toast(`오디오 파일을 ${kind === 'vocal' ? '보컬' : 'MR'}로 불러오는 중…`, 'info');
     for (const file of list) {
       try {
         const buffer = await engine.decodeFile(file);
-        this.addClip(buffer, 'mr', file.name.replace(/\.[^.]+$/, ''), this.state.playhead, {
+        this.addClip(buffer, kind, file.name.replace(/\.[^.]+$/, ''), this.state.playhead, {
           assetKind: 'upload',
           fileName: file.name,
         });
-        this.toast(`${file.name} · ${buffer.duration.toFixed(1)}초 추가됨`, 'ok');
+        this.toast(
+          `${file.name} · ${buffer.duration.toFixed(1)}초 ${kind === 'vocal' ? '보컬' : 'MR'} 트랙에 추가됨`,
+          'ok',
+        );
       } catch (err) {
         this.toast(`${file.name} 디코딩 실패: ${(err as Error).message}`, 'err');
       }
@@ -647,6 +653,25 @@ class StudioStore {
 
   selectClip(trackId: string, clipId: string) {
     this.commit({ selectedTrackId: trackId, selectedClipId: clipId });
+  }
+
+  /**
+   * MR ↔ 보컬 전환. An already-recorded vocal file that was uploaded as an MR can be switched
+   * to a vocal track so it gets vocal FX, the automatic pitch correction and the tune editor.
+   */
+  setTrackKind(trackId: string, kind: 'mr' | 'vocal') {
+    const track = this.state.tracks.find((t) => t.id === trackId);
+    if (!track || track.kind === kind) return;
+    const tracks = this.state.tracks.map((t) =>
+      t.id !== trackId ? t : { ...t, kind, color: COLORS[kind] },
+    );
+    this.commit({ tracks, selectedTrackId: trackId }, true);
+    this.toast(
+      kind === 'vocal'
+        ? `‘${track.name}’ → 보컬 트랙 · 믹싱·마스터링·튠 에디터에서 그대로 사용할 수 있습니다.`
+        : `‘${track.name}’ → MR 트랙으로 바꿨습니다.`,
+      'ok',
+    );
   }
 
   setTrackVolume(id: string, volume: number) {
@@ -1393,6 +1418,58 @@ class StudioStore {
     const length = Math.max(24, Math.ceil(maxEnd(tracks) + 3));
     this.commit({ tracks, length }, true);
     this.toast('클립의 수동 음정·박자 설정을 초기화했습니다.', 'info');
+  }
+
+  /* --------------------------------------------------- graphic tune editor */
+
+  /** Opens the Melodyne-style pitch editor for a clip (selected clip by default). */
+  openTuneEditor(clipId?: string | null) {
+    const target = clipId ? findClipIn(this.state, clipId) : selectSelectedClip(this.state);
+    if (!target) {
+      this.toast('튠 에디터로 열 클립을 먼저 선택하세요. (보컬 테이크 권장)', 'err');
+      return;
+    }
+    if (!engine.hasBuffer(target.clip.bufferId)) {
+      this.toast('원본 오디오를 찾을 수 없습니다.', 'err');
+      return;
+    }
+    this.commit({
+      tune: { open: true, clipId: target.clip.id, status: 'idle', step: '' },
+      selectedTrackId: target.track.id,
+      selectedClipId: target.clip.id,
+    });
+  }
+
+  closeTuneEditor() {
+    this.commit({ tune: { ...this.state.tune, open: false, status: 'idle', step: '' } });
+  }
+
+  setTuneStatus(status: TuneEditorState['status'], step = '') {
+    this.commit({ tune: { ...this.state.tune, status, step } });
+  }
+
+  /** Stores the edited syllable blobs on the clip — playback and WAV render pick them up. */
+  setTuneNotes(clipId: string, notes: TuneNote[]) {
+    const found = findClipIn(this.state, clipId);
+    if (!found) return;
+    const tracks = this.state.tracks.map((t) =>
+      t.id !== found.track.id
+        ? t
+        : { ...t, clips: t.clips.map((c) => (c.id === clipId ? { ...c, tuneNotes: notes } : c)) },
+    );
+    this.commit({ tracks }, true);
+  }
+
+  resetTuneNotes(clipId: string) {
+    const found = findClipIn(this.state, clipId);
+    if (!found) return;
+    const tracks = this.state.tracks.map((t) =>
+      t.id !== found.track.id
+        ? t
+        : { ...t, clips: t.clips.map((c) => (c.id === clipId ? { ...c, tuneNotes: [] } : c)) },
+    );
+    this.commit({ tracks }, true);
+    this.toast('음절 블록을 원래 피치로 되돌렸습니다.', 'ok');
   }
 
   snapClipToGrid(clipId: string) {

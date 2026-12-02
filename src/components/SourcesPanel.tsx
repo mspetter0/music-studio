@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { actions, selectTakes, useStudio } from '../store';
 import { engine } from '../audio/engine';
 import { formatTime } from '../audio/wav';
@@ -9,27 +10,58 @@ import type { InstrumentKind } from '../types';
 export function SourcesPanel() {
   const state = useStudio();
   const takes = selectTakes(state);
-  const fileRef = useRef<HTMLInputElement>(null);
+  const mrRef = useRef<HTMLInputElement>(null);
+  const voxRef = useRef<HTMLInputElement>(null);
+  const [uploadKind, setUploadKind] = useState<'mr' | 'vocal'>('mr');
   const [dragging, setDragging] = useState(false);
+
+  // one hidden input per destination: the destination never depends on state that may still be
+  // pending while the native file dialog is open
+  const pickFile = (kind: 'mr' | 'vocal') => {
+    // paint the destination chip synchronously, then open the picker inside the same user
+    // gesture (a delayed click would lose the activation and the dialog would not open)
+    flushSync(() => setUploadKind(kind));
+    (kind === 'vocal' ? voxRef : mrRef).current?.click();
+  };
 
   const onDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setDragging(false);
-    if (e.dataTransfer.files?.length) void actions.uploadFiles(e.dataTransfer.files);
+    if (e.dataTransfer.files?.length) void actions.uploadFiles(e.dataTransfer.files, uploadKind);
   };
 
   return (
     <div className="col-body">
       <section className="panel">
         <SectionTitle
-          title="MR · 반주"
-          en="INSTRUMENTAL"
+          title="오디오 불러오기"
+          en="IMPORT · MR / VOCAL"
           right={
-            <button className="mini-btn" onClick={() => fileRef.current?.click()} type="button">
+            <button className="mini-btn" onClick={() => pickFile(uploadKind)} type="button" data-test="upload-button">
               업로드
             </button>
           }
         />
+        <div className="upload-kind" role="group" aria-label="불러올 트랙 종류">
+          <button
+            type="button"
+            className={`upload-kind-btn ${uploadKind === 'mr' ? 'on' : ''}`}
+            data-test="upload-mr"
+            onClick={() => pickFile('mr')}
+          >
+            <b>MR로 불러오기</b>
+            <em>반주 · 악기</em>
+          </button>
+          <button
+            type="button"
+            className={`upload-kind-btn vocal ${uploadKind === 'vocal' ? 'on' : ''}`}
+            data-test="upload-vocal"
+            onClick={() => pickFile('vocal')}
+          >
+            <b>보컬로 불러오기</b>
+            <em>기존 보컬 녹음 파일</em>
+          </button>
+        </div>
         <div
           className={`dropzone ${dragging ? 'drag' : ''}`}
           onDragOver={(e) => {
@@ -38,25 +70,44 @@ export function SourcesPanel() {
           }}
           onDragLeave={() => setDragging(false)}
           onDrop={onDrop}
-          onClick={() => fileRef.current?.click()}
+          onClick={() => pickFile(uploadKind)}
           role="button"
           tabIndex={0}
         >
           <div className="drop-icon">⇪</div>
           <div className="drop-main">오디오 파일을 끌어다 놓기</div>
-          <div className="drop-sub">MP3 · WAV · M4A · AAC · FLAC</div>
+          <div className="drop-sub">
+            MP3 · WAV · M4A · AAC · FLAC · {uploadKind === 'vocal' ? '보컬 트랙에 추가' : 'MR 트랙에 추가'}
+          </div>
           <input
-            ref={fileRef}
+            ref={mrRef}
             type="file"
             accept="audio/*"
             multiple
             hidden
+            data-test="file-input"
             onChange={(e) => {
-              if (e.target.files) void actions.uploadFiles(e.target.files);
+              if (e.target.files) void actions.uploadFiles(e.target.files, 'mr');
+              e.target.value = '';
+            }}
+          />
+          <input
+            ref={voxRef}
+            type="file"
+            accept="audio/*"
+            multiple
+            hidden
+            data-test="file-input-vocal"
+            onChange={(e) => {
+              if (e.target.files) void actions.uploadFiles(e.target.files, 'vocal');
               e.target.value = '';
             }}
           />
         </div>
+        <p className="hint-text">
+          이미 녹음해 둔 보컬 WAV·MP3도 <b>보컬로 불러오기</b>로 올리면 2번 편집 · 3번 믹싱·마스터링과
+          🎹 튠 에디터에서 그대로 튜닝할 수 있습니다. 잘못 올렸다면 트랙 헤더의 <b>MR/VOX</b> 버튼으로 바꿀 수 있어요.
+        </p>
         <div className="row-2">
           <button className="mini-btn solid" onClick={() => void actions.generateSampleMR()} type="button">
             샘플 MR 생성
@@ -93,6 +144,15 @@ export function SourcesPanel() {
                 type="button"
               >
                 ＋
+              </button>
+              <button
+                className="mini-btn xs vox"
+                title="보컬 트랙으로 추가 (튠·믹싱·마스터링)"
+                data-test="asset-add-vocal"
+                onClick={() => actions.addAssetToTimeline(a.bufferId, 'vocal', a.name)}
+                type="button"
+              >
+                VOX
               </button>
             </div>
           ))}

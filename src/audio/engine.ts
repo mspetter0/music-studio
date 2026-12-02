@@ -362,7 +362,8 @@ export class AudioEngine {
         Math.abs(clip.pitchSemis ?? 0) > 0 ||
         Math.abs(clip.pitchCents ?? 0) > 0 ||
         Math.abs(speed - 1) > 1e-3 ||
-        (clip.pitchSegments ?? []).some((s) => Math.abs(s.cents) >= 1)
+        (clip.pitchSegments ?? []).some((s) => Math.abs(s.cents) >= 1) ||
+        (clip.tuneNotes ?? []).some((n) => n.semis !== 0 || n.cents !== 0)
       );
     };
     const anyShift = project.tracks.some((t) => t.clips.some((c) => needsShift(t, c)));
@@ -455,6 +456,7 @@ export class AudioEngine {
         : null;
     const steps = Math.max(2, Math.ceil(timelineDur / 0.01) + 2);
     const out = new Float32Array(steps);
+    const tuneCents = this.tuneOffsetCurve(clip, steps);
     for (let i = 0; i < steps; i++) {
       const local = i * 0.01;
       const bt = bufStart + local * speed;
@@ -468,9 +470,41 @@ export class AudioEngine {
       }
       let cents = manualCents;
       for (const s of segments) if (local >= s.start && local < s.end) cents += s.cents;
+      cents += tuneCents[i];
       out[i] = r * Math.pow(2, cents / 1200) / speed;
     }
     return out;
+  }
+
+  /**
+   * Per-10ms cents curve produced by the graphic tune editor: every syllable blob shifts the
+   * audio inside its own start/end range, cross-faded over ~30ms so neighbouring blobs do not click.
+   */
+  private tuneOffsetCurve(clip: Clip, steps: number): Float32Array {
+    const notes = clip.tuneNotes;
+    const curve = new Float32Array(steps);
+    if (!notes || !notes.length) return curve;
+    let any = false;
+    for (const n of notes) {
+      const cents = n.semis * 100 + n.cents;
+      if (!cents) continue;
+      any = true;
+      const from = Math.max(0, Math.floor(n.start / 0.01));
+      const to = Math.min(steps - 1, Math.ceil(n.end / 0.01));
+      for (let k = from; k <= to; k++) curve[k] = cents;
+    }
+    if (!any) return curve;
+    const tmp = new Float32Array(steps);
+    for (let pass = 0; pass < 3; pass++) {
+      for (let i = 0; i < steps; i++) {
+        const a = curve[Math.max(0, i - 1)];
+        const b = curve[i];
+        const c = curve[Math.min(steps - 1, i + 1)];
+        tmp[i] = a * 0.25 + b * 0.5 + c * 0.25;
+      }
+      curve.set(tmp);
+    }
+    return curve;
   }
 
   /* ------------------------------------------------------------ transport */

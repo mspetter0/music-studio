@@ -418,7 +418,16 @@ function TrackLane({
             S
           </button>
           <TrackLevel id={track.id} />
-          <span className="th-kind">{track.kind === 'mr' ? 'MR' : track.kind === 'vocal' ? 'VOX' : track.kind === 'inst' ? 'INST' : 'TEST'}</span>
+          <button
+            className={`th-kind kind-btn ${track.kind === 'vocal' ? 'vox' : ''}`}
+            type="button"
+            data-test="track-kind"
+            title="MR ↔ 보컬 트랙 전환 (기존 보컬 파일을 튠·믹싱에 쓰기)"
+            disabled={track.kind !== 'mr' && track.kind !== 'vocal'}
+            onClick={() => actions.setTrackKind(track.id, track.kind === 'vocal' ? 'mr' : 'vocal')}
+          >
+            {track.kind === 'mr' ? 'MR' : track.kind === 'vocal' ? 'VOX' : track.kind === 'inst' ? 'INST' : 'TEST'}
+          </button>
         </div>
         <div className="th-slider">
           <span>VOL</span>
@@ -540,6 +549,21 @@ function ClipInspector() {
           버퍼 오프셋
           <span>{clip.offset.toFixed(2)}s</span>
         </label>
+      </div>
+      <div className="ci-actions">
+        <button className="mini-btn" type="button" data-test="ci-tune" onClick={() => actions.openTuneEditor(clip.id)}>
+          🎹 멜로다인 튠 에디터
+        </button>
+        {(track.kind === 'mr' || track.kind === 'vocal') && (
+          <button
+            className="mini-btn"
+            type="button"
+            data-test="ci-kind"
+            onClick={() => actions.setTrackKind(track.id, track.kind === 'vocal' ? 'mr' : 'vocal')}
+          >
+            {track.kind === 'vocal' ? 'MR 트랙으로 전환' : '보컬 트랙으로 전환'}
+          </button>
+        )}
       </div>
     </div>
   );

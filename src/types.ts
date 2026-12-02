@@ -28,6 +28,42 @@ export interface Clip {
   nudgeMs?: number;
   /** per-section pitch offsets, times local to the clip in timeline seconds */
   pitchSegments?: PitchSegment[];
+  /** Melodyne-style syllable blobs from the graphic tune editor (local timeline seconds) */
+  tuneNotes?: TuneNote[];
+}
+
+/** One detected syllable / note blob in the graphical tune editor. */
+export interface TuneNote {
+  id: string;
+  /** local start / end in timeline seconds from the clip start */
+  start: number;
+  end: number;
+  /** detected average pitch of the take as fractional MIDI (69.32 = A4 +32 cents) */
+  midi: number;
+  /** pitch offset applied to the whole syllable, in semitones */
+  semis: number;
+  /** extra fine offset on top of `semis`, -50..+50 cents */
+  cents: number;
+  /** palette slot for the blob colour */
+  color: number;
+  /** original pitch contour of the syllable: local seconds + fractional MIDI */
+  curve: TunePoint[];
+  /** consonant / breath attack in front of the note, seconds (draws the thin lead-in) */
+  lead?: number;
+}
+
+export interface TunePoint {
+  t: number;
+  midi: number;
+}
+
+/** Tune editor view state (the analysis + edits themselves live on the clip). */
+export interface TuneEditorState {
+  open: boolean;
+  clipId: string | null;
+  /** analysis progress: 'idle' | 'analyzing' | 'ready' | 'empty' | 'error' */
+  status: 'idle' | 'analyzing' | 'ready' | 'empty' | 'error';
+  step: string;
 }
 
 export interface PitchSegment {
@@ -256,6 +292,7 @@ export interface StudioState {
   genre: GenreState;
   mixTab: MixTab;
   manual: ManualState;
+  tune: TuneEditorState;
 }
 
 export type MobileTab = 'sources' | 'mix' | 'lyrics' | 'cover';

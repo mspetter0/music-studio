@@ -9,6 +9,7 @@ Covers desktop (1440x900) and mobile (390x844):
     cover studio, AI API modal, console errors 0, no horizontal overflow
 """
 import json
+import os
 import math
 import random
 import struct
@@ -19,6 +20,8 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
+
+BROWSER_LIB = "/workspace/tools/syslibs/root/usr/lib/x86_64-linux-gnu"
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
@@ -125,7 +128,7 @@ def main():
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
-            args=[
+            env={**os.environ, 'LD_LIBRARY_PATH': BROWSER_LIB}, args=[
                 "--autoplay-policy=no-user-gesture-required",
                 "--use-fake-ui-for-media-stream",
                 "--use-fake-device-for-media-stream",

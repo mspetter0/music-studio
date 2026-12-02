@@ -46,6 +46,20 @@ export function ManualPanel() {
         }
       />
 
+      <button
+        className="tune-open-btn"
+        type="button"
+        data-test="open-tune-editor"
+        onClick={() => actions.openTuneEditor(clip.id)}
+      >
+        <span className="tob-ico">🎹</span>
+        <span className="tob-text">
+          <b>멜로다인 튠 에디터 열기</b>
+          <em>음절 블록 드래그 · 더블클릭 정음 스냅 · 피치 커브</em>
+        </span>
+        <span className="tob-arrow">›</span>
+      </button>
+
       <div className="man-target">
         <div className="man-tracks" role="group" aria-label="대상 트랙">
           {state.tracks.map((t) => (
