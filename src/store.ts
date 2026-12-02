@@ -1326,6 +1326,15 @@ class StudioStore {
       const maxSpan = buffer ? Math.max(0.05, buffer.duration - clip.offset) : span;
       next.speed = newSpeed;
       next.duration = clamp(span, 0.05, maxSpan) / newSpeed;
+      if (clip.tuneNotes?.length) {
+        const k = oldSpeed / newSpeed;
+        next.tuneNotes = clip.tuneNotes.map((n) => ({
+          ...n,
+          start: n.start * k,
+          end: n.end * k,
+          curve: n.curve.map((p) => ({ t: p.t * k, midi: p.midi })),
+        }));
+      }
     }
     if (patch.nudgeMs !== undefined) {
       const oldMs = clip.nudgeMs ?? 0;

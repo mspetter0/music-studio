@@ -114,15 +114,16 @@ export function TuneEditor() {
       actions.setTuneStatus('error', '원본 오디오를 찾을 수 없습니다.');
       return;
     }
+    const cacheKey = `${clip.clip.bufferId}|${clip.clip.speed ?? 1}`;
     const saved = clip.clip.tuneNotes;
     if (saved && saved.length) {
       setNotes(saved.map((n) => ({ ...n, curve: [...n.curve] })));
       setMessage(`저장된 튠 편집을 불러왔습니다 · 음절 ${saved.length}개`);
       actions.setTuneStatus('ready');
-      setAnalysis(analysisCache.get(clip.clip.bufferId) ?? null);
+      setAnalysis(analysisCache.get(cacheKey) ?? null);
       return;
     }
-    const cached = analysisCache.get(clip.clip.bufferId);
+    const cached = analysisCache.get(cacheKey);
     if (cached) {
       setNotes(cached.notes.map((n) => ({ ...n, curve: [...n.curve] })));
       setAnalysis(cached);
@@ -134,7 +135,7 @@ export function TuneEditor() {
     const id = window.setTimeout(() => {
       try {
         const result = analyzeTune(buffer, clip.clip.speed ?? 1);
-        analysisCache.set(clip.clip.bufferId, result);
+        analysisCache.set(cacheKey, result);
         setAnalysis(result);
         setNotes(result.notes.map((n) => ({ ...n, curve: [...n.curve] })));
         actions.setTuneStatus(result.notes.length ? 'ready' : 'empty');

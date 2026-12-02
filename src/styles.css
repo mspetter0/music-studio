@@ -4385,6 +4385,10 @@ input[type='range']::-webkit-slider-thumb {
   .tune-stage {
     padding: 6px 6px 0;
   }
+  /* vertical touch drag = pitch, horizontal touch drag = scroll the roll */
+  .tune-grid {
+    touch-action: pan-x;
+  }
   .tune-status {
     padding: 6px 10px 8px;
     gap: 4px 7px;
