@@ -91,6 +91,7 @@ python3 -m http.server 4173 -d dist     # 또는 npm run preview
 python3 test/e2e.py                     # 기본 스튜디오 전 과정
 python3 test/e2e_genre.py                # 장르 프리셋 · 곡명/파일/샘플 레퍼런스 매칭
 python3 test/e2e_manual.py               # 수동 음정 · 박자 · 키 탭 (+ 렌더 WAV FFT 검증)
+python3 test/e2e_pages.py                # 배포된 GitHub Pages 사이트 실접속 검증
 ```
 
 검증 항목: 샘플 MR·가상 테이크·가상 악기·테스트 오디오 생성, 클립 분할, AI 자동 수정(음정·믹싱·마스터링),
