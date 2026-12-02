@@ -145,7 +145,7 @@ export function VocalRemovePanel() {
             <span>
               {vr.stats.mode === 'stereo'
                 ? `스테레오 센터 −${Math.abs(vr.stats.centerDropDb).toFixed(1)}dB`
-                : `중역 감쇄 −${Math.abs(vr.stats.bands.midDb).toFixed(1)}dB`}
+                : '모노 · 중역 감쇄 EQ'}
             </span>
             <span>
               중역 {signed(vr.stats.bands.midDb)} · 저역 {signed(vr.stats.bands.lowDb)} · 고역{' '}
