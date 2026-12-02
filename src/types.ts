@@ -293,9 +293,77 @@ export interface StudioState {
   mixTab: MixTab;
   manual: ManualState;
   tune: TuneEditorState;
+  mr: MrSearchState;
 }
 
 export type MobileTab = 'sources' | 'mix' | 'lyrics' | 'cover';
+
+/* --------------------------------------------------- karaoke MR search */
+
+/** Where a karaoke MR result can actually be used. */
+export type MrSource =
+  /** YouTube karaoke video: played through the official IFrame embed (no audio extraction). */
+  | 'youtube'
+  /** CC-licensed instrumental audio file that can be decoded into an MR track. */
+  | 'file';
+
+/** Suffix appended to the typed song title when searching. */
+export type MrKeyword = '노래방' | 'MR' | '반주' | 'TJ노래방' | '금영노래방' | '';
+
+export interface MrResult {
+  id: string;
+  source: MrSource;
+  title: string;
+  channel: string;
+  /** seconds; 0 when the source does not report it */
+  duration: number;
+  thumbnail: string;
+  /** YouTube video id (source = 'youtube') */
+  videoId?: string;
+  /** direct audio file url (source = 'file') */
+  audioUrl?: string;
+  pageUrl?: string;
+  /** 'jamendo' · 'ccmixter' … for file results */
+  provider?: string;
+  /** license short name for file results */
+  license?: string;
+}
+
+export interface MrRecentPick {
+  id: string;
+  source: MrSource;
+  title: string;
+  channel: string;
+  videoId?: string;
+  audioUrl?: string;
+  at: number;
+}
+
+export interface MrSearchState {
+  query: string;
+  /** active source tab */
+  tab: MrSource;
+  keyword: MrKeyword;
+  status: 'idle' | 'loading' | 'done' | 'error';
+  results: MrResult[];
+  error: string | null;
+  /** which search backend answered (shown small under the results) */
+  via: string | null;
+  recentSearches: string[];
+  recentPicks: MrRecentPick[];
+  selected: MrResult | null;
+  /** YouTube embed is mounted while this is true */
+  playerOpen: boolean;
+  /** bumped to restart the embed from the beginning */
+  playToken: number;
+  /** id of a file result currently being downloaded / decoded */
+  fileBusyId: string | null;
+  linkInput: string;
+  /** Korean message when the embedded player refuses to play (blocked embed, private video …) */
+  playerError: string | null;
+  /** video ids whose owner blocks playback outside YouTube (remembered in localStorage) */
+  blockedIds: string[];
+}
 
 /** Column 3 tab: automatic genre/reference help vs. manual pitch/beat/key tuning. */
 export type MixTab = 'auto' | 'manual';

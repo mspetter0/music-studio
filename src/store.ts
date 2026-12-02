@@ -18,6 +18,7 @@ import {
   patternShape,
 } from './audio/synth';
 import { encodeWav, uid } from './audio/wav';
+import { fetchInstrumental, parseYoutubeId, searchInstrumentals, searchKaraoke, youtubeResultFromId } from './mr/search';
 import {
   analyzeReference,
   buildTextProfile,
@@ -55,6 +56,11 @@ import type {
   LyricsState,
   MixTab,
   MasterSettings,
+  MrKeyword,
+  MrRecentPick,
+  MrResult,
+  MrSearchState,
+  MrSource,
   PatternState,
   PitchSettings,
   RefStats,
@@ -141,6 +147,62 @@ const initialMaster: MasterSettings = {
 };
 
 const LYRICS_KEY = 'studio4.lyrics.v1';
+const MR_HISTORY_KEY = 'studio4.mr.history.v1';
+const MR_BLOCKED_KEY = 'studio4.mr.blocked.v1';
+
+/** Video ids whose owner refused playback outside YouTube — badged in later searches. */
+function loadBlockedIds(): string[] {
+  try {
+    const raw = localStorage.getItem(MR_BLOCKED_KEY);
+    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string').slice(0, 60) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveBlockedIds(ids: string[]) {
+  try {
+    localStorage.setItem(MR_BLOCKED_KEY, JSON.stringify(ids.slice(0, 60)));
+  } catch {
+    /* ignore */
+  }
+}
+
+interface MrHistory {
+  searches: string[];
+  picks: MrRecentPick[];
+}
+
+/** Recent karaoke searches / used MRs survive a reload (localStorage only, nothing leaves the browser). */
+function loadMrHistory(): MrHistory {
+  try {
+    const raw = localStorage.getItem(MR_HISTORY_KEY);
+    if (!raw) return { searches: [], picks: [] };
+    const parsed = JSON.parse(raw) as Partial<MrHistory>;
+    return {
+      searches: Array.isArray(parsed.searches) ? parsed.searches.filter((s): s is string => typeof s === 'string').slice(0, 8) : [],
+      picks: Array.isArray(parsed.picks)
+        ? parsed.picks
+            .filter((p): p is MrRecentPick => !!p && typeof p.title === 'string' && (p.source === 'youtube' || p.source === 'file'))
+            .slice(0, 8)
+        : [],
+    };
+  } catch {
+    return { searches: [], picks: [] };
+  }
+}
+
+function saveMrHistory(mr: MrSearchState) {
+  try {
+    localStorage.setItem(
+      MR_HISTORY_KEY,
+      JSON.stringify({ searches: mr.recentSearches.slice(0, 8), picks: mr.recentPicks.slice(0, 8) }),
+    );
+  } catch {
+    /* storage full or blocked — the session still works */
+  }
+}
 
 const DEFAULT_LYRICS = `[Verse]
 새벽 공기가 조금씩 밝아올 때
@@ -205,6 +267,7 @@ function defaultCover(lyric: string): CoverSettings {
 
 function initialState(): StudioState {
   const lyrics = loadLyrics();
+  const mrHistory = loadMrHistory();
   return {
     bpm: 100,
     beatsPerBar: 4,
@@ -253,6 +316,24 @@ function initialState(): StudioState {
     mixTab: 'auto',
     manual: { grid: '1/8', keys: { mr: null, vocal: null }, note: null },
     tune: { open: false, clipId: null, status: 'idle', step: '' },
+    mr: {
+      query: '',
+      tab: 'youtube',
+      keyword: 'MR',
+      status: 'idle',
+      results: [],
+      error: null,
+      via: null,
+      recentSearches: mrHistory.searches,
+      recentPicks: mrHistory.picks,
+      selected: null,
+      playerOpen: false,
+      playToken: 0,
+      fileBusyId: null,
+      linkInput: '',
+      playerError: null,
+      blockedIds: loadBlockedIds(),
+    },
   };
 }
 
@@ -585,6 +666,171 @@ class StudioStore {
     });
     this.addClip(buffer, 'vocal', `가상 보컬 ${takes + 1}`, this.state.playhead);
     this.toast('가상 마이크로 보컬 테이크를 만들었습니다. (음정 드리프트 포함)', 'ok');
+  }
+
+  /* ------------------------------------------------------ karaoke MR search */
+
+  private patchMr(patch: Partial<MrSearchState>) {
+    this.commit({ mr: { ...this.state.mr, ...patch } });
+  }
+
+  /** Remembers a used MR in "최근 사용한 MR" (localStorage). */
+  private rememberMrPick(result: MrResult) {
+    const pick: MrRecentPick = {
+      id: result.id,
+      source: result.source,
+      title: result.title,
+      channel: result.channel,
+      videoId: result.videoId,
+      audioUrl: result.audioUrl,
+      at: Date.now(),
+    };
+    const mr = { ...this.state.mr, recentPicks: [pick, ...this.state.mr.recentPicks.filter((p) => p.id !== pick.id)].slice(0, 8) };
+    this.commit({ mr });
+    saveMrHistory(mr);
+  }
+
+  setMrQuery(query: string) {
+    this.patchMr({ query });
+  }
+
+  setMrLink(linkInput: string) {
+    this.patchMr({ linkInput });
+  }
+
+  setMrTab(tab: MrSource) {
+    if (this.state.mr.tab === tab) return;
+    this.patchMr({ tab, status: 'idle', results: [], error: null, via: null, selected: null, playerOpen: false, playerError: null });
+  }
+
+  setMrKeyword(keyword: MrKeyword) {
+    this.patchMr({ keyword });
+  }
+
+  /** Runs a real search against the active source (YouTube karaoke or free instrumental files). */
+  async searchMr(term?: string) {
+    const mr = this.state.mr;
+    const base = (term ?? mr.query).trim();
+    if (!base) {
+      this.toast('곡 제목을 입력해 주세요.', 'err');
+      return;
+    }
+    // the karaoke keyword suffix only makes sense for the YouTube search
+    const tab = mr.tab;
+    const query = tab === 'youtube' ? [base, mr.keyword].filter(Boolean).join(' ') : base;
+    const recentSearches = [base, ...mr.recentSearches.filter((s) => s !== base)].slice(0, 8);
+    const next: MrSearchState = { ...mr, query: base, status: 'loading', error: null, via: null, recentSearches };
+    this.commit({ mr: next });
+    saveMrHistory(next);
+    try {
+      const res = tab === 'youtube' ? await searchKaraoke(query) : await searchInstrumentals(query);
+      if (this.state.mr.tab !== tab) return; // the tab changed while the request was in flight
+      this.patchMr({ status: 'done', results: res.results, via: res.via, error: null });
+      if (!res.results.length) this.toast('검색 결과가 없습니다. 제목이나 키워드를 바꿔 보세요.', 'info');
+    } catch (err) {
+      if (this.state.mr.tab !== tab) return;
+      this.patchMr({ status: 'error', results: [], error: (err as Error).message, via: null });
+    }
+  }
+
+  selectMr(result: MrResult) {
+    if (result.source === 'youtube') {
+      this.patchMr({
+        selected: result,
+        playerOpen: true,
+        playToken: this.state.mr.playToken + 1,
+        linkInput: '',
+        playerError: null,
+      });
+      this.rememberMrPick(result);
+    } else {
+      this.patchMr({ selected: result, playerOpen: false, linkInput: '', playerError: null });
+    }
+  }
+
+  /** Restarts the embed from the beginning. */
+  replayMr() {
+    const sel = this.state.mr.selected;
+    if (!sel || sel.source !== 'youtube') return;
+    this.patchMr({ playerOpen: true, playToken: this.state.mr.playToken + 1, playerError: null });
+  }
+
+  /** Called by the embedded player when it cannot play (101/150 = owner blocked external playback). */
+  setMrPlayerError(message: string, videoId?: string) {
+    // late messages from a player that was already closed must not reopen the error box
+    if (!this.state.mr.playerOpen) return;
+    let blockedIds = this.state.mr.blockedIds;
+    if (videoId && !blockedIds.includes(videoId)) {
+      blockedIds = [videoId, ...blockedIds].slice(0, 60);
+      saveBlockedIds(blockedIds);
+    }
+    this.patchMr({ playerError: message, blockedIds });
+  }
+
+  clearMrPlayerError() {
+    if (this.state.mr.playerError) this.patchMr({ playerError: null });
+  }
+
+  stopMrPlayer() {
+    this.patchMr({ playerOpen: false, playerError: null });
+  }
+
+  /** Fallback path: a pasted YouTube link becomes a playable MR. */
+  openMrLink() {
+    const id = parseYoutubeId(this.state.mr.linkInput);
+    if (!id) {
+      this.toast('유튜브 링크에서 영상 ID를 찾지 못했습니다. 예: https://youtu.be/dQw4w9WgXcQ', 'err');
+      return;
+    }
+    const result = youtubeResultFromId(id);
+    this.patchMr({ selected: result, playerOpen: true, playToken: this.state.mr.playToken + 1, linkInput: '', playerError: null });
+    this.rememberMrPick(result);
+    this.toast('붙여넣은 유튜브 MR을 열었습니다.', 'ok');
+  }
+
+  /** Plays the backing and starts a voice take against it (mic recording, no audio extraction). */
+  async useMrForRecording() {
+    const sel = this.state.mr.selected;
+    if (!sel || sel.source !== 'youtube') {
+      this.toast('먼저 유튜브 노래방 결과를 골라 주세요.', 'err');
+      return;
+    }
+    if (this.state.isPlaying) this.pause();
+    this.commit({ playhead: 0 });
+    this.patchMr({ playerOpen: true, playToken: this.state.mr.playToken + 1, playerError: null });
+    if (!this.state.isRecording) await this.toggleRecord();
+    this.rememberMrPick(sel);
+    this.toast('반주가 처음부터 재생됩니다. 헤드폰을 쓰고 함께 불러 주세요. (반주는 유튜브에서 재생, 목소리만 테이크로 녹음)', 'ok');
+  }
+
+  /** Downloads a CC-licensed instrumental and decodes it straight into an MR track. */
+  async loadMrFile(result: MrResult) {
+    if (this.state.mr.fileBusyId) return;
+    if (!result.audioUrl) {
+      this.toast('이 결과에는 내려받을 오디오 파일이 없습니다.', 'err');
+      return;
+    }
+    this.patchMr({ fileBusyId: result.id, selected: result });
+    this.toast('반주 파일을 내려받는 중…', 'info');
+    try {
+      const blob = await fetchInstrumental(result.audioUrl);
+      const ext = (blob.type.split('/')[1] || 'mp3').replace('mpeg', 'mp3').split(';')[0];
+      const file = new File([blob], `${result.title}.${ext}`, { type: blob.type || 'audio/mpeg' });
+      const buffer = await engine.decodeFile(file);
+      this.addClip(buffer, 'mr', result.title, this.state.playhead, { assetKind: 'mr', fileName: result.title });
+      this.rememberMrPick(result);
+      this.toast(`${result.title} · ${buffer.duration.toFixed(1)}초 MR 트랙에 추가했습니다.`, 'ok');
+    } catch (err) {
+      this.toast(`반주 파일을 불러오지 못했습니다 (${(err as Error).message}). 다른 결과를 골라 주세요.`, 'err');
+    } finally {
+      this.patchMr({ fileBusyId: null });
+    }
+  }
+
+  clearMrHistory() {
+    const mr = { ...this.state.mr, recentSearches: [], recentPicks: [] };
+    this.commit({ mr });
+    saveMrHistory(mr);
   }
 
   /* ------------------------------------------------------------ pattern */

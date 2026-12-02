@@ -5,6 +5,7 @@ import { engine } from '../audio/engine';
 import { formatTime } from '../audio/wav';
 import { patternLabels, patternShape } from '../audio/synth';
 import { Meter, SectionTitle, Seg, Toggle } from './ui';
+import { MrPanel } from './MrPanel';
 import type { InstrumentKind } from '../types';
 
 export function SourcesPanel() {
@@ -32,6 +33,8 @@ export function SourcesPanel() {
 
   return (
     <div className="col-body">
+      <MrPanel />
+
       <section className="panel">
         <SectionTitle
           title="오디오 불러오기"
