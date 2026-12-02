@@ -18,12 +18,10 @@ const PIPED_APIS = [
   'https://api.piped.private.coffee',
   'https://pipedapi.ducks.party',
   'https://api.piped.projectsegfau.lt',
-  'https://pipedapi.adminforge.de',
-  'https://pipedapi.kavin.rocks',
 ];
 
 const LAST_API_KEY = 'studio4.mr.api.v1';
-const TIMEOUT_MS = 9000;
+const TIMEOUT_MS = 8000;
 
 interface PipedItem {
   url?: string;
