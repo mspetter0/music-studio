@@ -19,6 +19,7 @@ import {
 } from './audio/synth';
 import { encodeWav, uid } from './audio/wav';
 import { fetchInstrumental, parseYoutubeId, searchInstrumentals, searchKaraoke, youtubeResultFromId } from './mr/search';
+import { removeVocals, type MrRemoveStrength } from './audio/vocalRemover';
 import {
   analyzeReference,
   buildTextProfile,
@@ -71,6 +72,7 @@ import type {
   TrackKind,
   TuneEditorState,
   TuneNote,
+  VocalRemoveState,
 } from './types';
 
 const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
@@ -334,6 +336,22 @@ function initialState(): StudioState {
       playerError: null,
       blockedIds: loadBlockedIds(),
     },
+    vocalRemove: {
+      status: 'idle',
+      step: '',
+      progress: 0,
+      strength: 'normal',
+      autoAdd: true,
+      sourceName: null,
+      sourceBufferId: null,
+      sourceDuration: 0,
+      sourceChannels: 0,
+      resultBufferId: null,
+      stats: null,
+      error: null,
+      previewing: null,
+      addedClipId: null,
+    },
   };
 }
 
@@ -419,6 +437,10 @@ class StudioStore {
     if (!this.state.tracks.some((t) => t.clips.length)) {
       this.toast('먼저 MR을 추가하거나 녹음을 해 주세요.', 'err');
       return;
+    }
+    if (this.state.vocalRemove.previewing) {
+      engine.stopPreview();
+      this.patchVr({ previewing: null });
     }
     try {
       await engine.ensure();
@@ -831,6 +853,155 @@ class StudioStore {
     const mr = { ...this.state.mr, recentSearches: [], recentPicks: [] };
     this.commit({ mr });
     saveMrHistory(mr);
+  }
+
+  /* ------------------------------------- original song → backing (MR) */
+
+  private patchVr(patch: Partial<VocalRemoveState>) {
+    this.commit({ vocalRemove: { ...this.state.vocalRemove, ...patch } });
+  }
+
+  setVrStrength(strength: MrRemoveStrength) {
+    this.patchVr({ strength });
+  }
+
+  setVrAutoAdd(autoAdd: boolean) {
+    this.patchVr({ autoAdd });
+  }
+
+  /** 원곡 파일을 디코딩해 "분리 대기" 상태로 둔다(트랙에는 아직 넣지 않음). */
+  async loadRemovalSong(file: File) {
+    const vr = this.state.vocalRemove;
+    if (vr.status === 'running') return;
+    engine.stopPreview();
+    this.patchVr({
+      status: 'loading',
+      step: `${file.name} 여는 중`,
+      progress: 0.1,
+      error: null,
+      sourceName: file.name.replace(/\.[^.]+$/, ''),
+      sourceBufferId: null,
+      sourceDuration: 0,
+      sourceChannels: 0,
+      resultBufferId: null,
+      stats: null,
+      previewing: null,
+      addedClipId: null,
+    });
+    try {
+      const buffer = await engine.decodeFile(file);
+      const bufferId = engine.addBuffer(buffer);
+      this.patchVr({
+        status: 'ready',
+        step: '',
+        progress: 0,
+        sourceBufferId: bufferId,
+        sourceDuration: buffer.duration,
+        sourceChannels: buffer.numberOfChannels,
+      });
+      this.toast(
+        `${file.name} · ${buffer.duration.toFixed(1)}초 · ${buffer.numberOfChannels >= 2 ? '스테레오' : '모노'} · 반주 분리 준비 완료`,
+        'ok',
+      );
+    } catch (err) {
+      this.patchVr({
+        status: 'error',
+        step: '',
+        progress: 0,
+        error: `파일을 열지 못했습니다: ${(err as Error).message}`,
+        sourceName: null,
+      });
+      this.toast(`원곡 파일을 열지 못했습니다: ${(err as Error).message}`, 'err');
+    }
+  }
+
+  /** 선택한 강도로 보컬을 지워 반주 버퍼를 만든다(자동 적재 옵션이 켜져 있으면 MR 트랙에도 바로 넣는다). */
+  async runVocalRemove() {
+    const vr = this.state.vocalRemove;
+    if (vr.status === 'running') return;
+    const source = vr.sourceBufferId ? engine.getBuffer(vr.sourceBufferId) : undefined;
+    if (!source) {
+      this.toast('원곡 음원 파일을 먼저 선택해 주세요.', 'err');
+      return;
+    }
+    const strength = vr.strength;
+    engine.stopPreview();
+    this.patchVr({
+      status: 'running',
+      step: '대역 분리 · 중앙(센터) 성분 계산',
+      progress: 0.15,
+      previewing: null,
+      error: null,
+    });
+    await new Promise((r) => setTimeout(r, 40)); // 진행 표시를 먼저 그린다
+    try {
+      const { buffer, stats } = removeVocals(source, strength);
+      this.patchVr({ progress: 0.85, step: '스테레오 복원 · 정규화' });
+      await new Promise((r) => setTimeout(r, 20));
+      const resultBufferId = engine.addBuffer(buffer);
+      this.patchVr({ status: 'done', step: '', progress: 1, resultBufferId, stats, addedClipId: null });
+      if (this.state.vocalRemove.autoAdd) this.addRemovalToTimeline(true);
+      this.toast(
+        `반주 분리 완료 · ${stats.mode === 'stereo' ? '센터 소거' : '모노 폴백'} · 중역 ${stats.bands.midDb.toFixed(1)}dB · ${(stats.elapsedMs / 1000).toFixed(1)}초`,
+        'ok',
+      );
+    } catch (err) {
+      this.patchVr({ status: 'error', step: '', progress: 0, error: `반주 분리 실패: ${(err as Error).message}` });
+      this.toast(`반주 분리에 실패했습니다: ${(err as Error).message}`, 'err');
+    }
+  }
+
+  /** 분리된 반주를 2번 칼럼 MR 트랙에 적재한다. */
+  addRemovalToTimeline(silent = false) {
+    const vr = this.state.vocalRemove;
+    const buf = vr.resultBufferId ? engine.getBuffer(vr.resultBufferId) : undefined;
+    if (!buf) {
+      if (!silent) this.toast('분리된 반주가 없습니다. 먼저 반주(MR) 분리를 실행해 주세요.', 'err');
+      return;
+    }
+    const name = `${vr.sourceName ?? '원곡'} (MR)`;
+    this.addClip(buf, 'mr', name, this.state.playhead, { assetKind: 'mr', fileName: `${name}.wav` });
+    this.patchVr({ addedClipId: this.state.selectedClipId });
+    if (!silent) this.toast(`‘${name}’을 MR 트랙에 넣었습니다 · ${buf.duration.toFixed(1)}초`, 'ok');
+  }
+
+  /** 분리된 반주를 16bit WAV로 내려받는다. */
+  downloadVocalRemove() {
+    const vr = this.state.vocalRemove;
+    const buf = vr.resultBufferId ? engine.getBuffer(vr.resultBufferId) : undefined;
+    if (!buf) {
+      this.toast('먼저 반주(MR) 분리를 실행해 주세요.', 'err');
+      return;
+    }
+    const blob = encodeWav(buf);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${vr.sourceName ?? '원곡'} (MR).wav`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+    this.toast(`MR WAV 저장 · ${(blob.size / 1024 / 1024).toFixed(1)}MB · 16bit ${Math.round(buf.sampleRate / 1000)}kHz`, 'ok');
+  }
+
+  /** 원곡 ↔ 분리된 MR 미리듣기 토글. */
+  previewVocalRemove(which: 'source' | 'result') {
+    const vr = this.state.vocalRemove;
+    const id = which === 'source' ? vr.sourceBufferId : vr.resultBufferId;
+    if (!id) {
+      this.toast(which === 'source' ? '원곡 파일을 먼저 선택해 주세요.' : '분리된 반주가 아직 없습니다.', 'err');
+      return;
+    }
+    if (vr.previewing === which) {
+      engine.stopPreview();
+      this.patchVr({ previewing: null });
+      return;
+    }
+    this.patchVr({ previewing: which });
+    void engine.previewBuffer(id, () => {
+      if (this.state.vocalRemove.previewing === which) this.patchVr({ previewing: null });
+    });
   }
 
   /* ------------------------------------------------------------ pattern */

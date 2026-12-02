@@ -1,4 +1,5 @@
 import type { ApiSettings } from './audio/externalApi';
+import type { MrRemoveStrength, VocalRemoveStats } from './audio/vocalRemover';
 
 export type TrackKind = 'mr' | 'vocal' | 'inst' | 'test';
 
@@ -294,6 +295,7 @@ export interface StudioState {
   manual: ManualState;
   tune: TuneEditorState;
   mr: MrSearchState;
+  vocalRemove: VocalRemoveState;
 }
 
 export type MobileTab = 'sources' | 'mix' | 'lyrics' | 'cover';
@@ -363,6 +365,31 @@ export interface MrSearchState {
   playerError: string | null;
   /** video ids whose owner blocks playback outside YouTube (remembered in localStorage) */
   blockedIds: string[];
+}
+
+/* ------------------------------------------- original song → backing (MR) */
+
+/** 원곡 파일에서 보컬을 지워 반주만 남기는 작업의 상태. */
+export interface VocalRemoveState {
+  /** idle = 파일 없음 · loading = 디코딩 중 · ready = 실행 가능 · running = 분리 중 · done = 결과 있음 */
+  status: 'idle' | 'loading' | 'ready' | 'running' | 'done' | 'error';
+  step: string;
+  progress: number;
+  strength: MrRemoveStrength;
+  /** 분리가 끝나면 곧바로 MR 트랙에 넣는다 */
+  autoAdd: boolean;
+  /** 확장자를 뗀 원곡 파일 이름 */
+  sourceName: string | null;
+  sourceBufferId: string | null;
+  sourceDuration: number;
+  sourceChannels: number;
+  resultBufferId: string | null;
+  stats: VocalRemoveStats | null;
+  error: string | null;
+  /** 미리듣기 중인 쪽(원곡 / 분리된 MR) */
+  previewing: 'source' | 'result' | null;
+  /** MR 트랙에 넣은 클립 id (이미 넣었으면 버튼이 체크 상태) */
+  addedClipId: string | null;
 }
 
 /** Column 3 tab: automatic genre/reference help vs. manual pitch/beat/key tuning. */
