@@ -71,11 +71,11 @@ export function parseYoutubeId(input: string): string | null {
   return null;
 }
 
-export function youtubeResultFromId(videoId: string, title = '붙여넣은 유튜브 MR'): MrResult {
+export function youtubeResultFromId(videoId: string, title?: string): MrResult {
   return {
     id: `yt:${videoId}`,
     source: 'youtube',
-    title,
+    title: title ?? `붙여넣은 MR · ${videoId.slice(0, 6)}`,
     channel: 'YouTube',
     duration: 0,
     thumbnail: `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`,
