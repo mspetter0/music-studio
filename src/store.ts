@@ -553,9 +553,10 @@ class StudioStore {
     kind: TrackKind,
     name: string,
     at: number,
-    opts: { assetKind?: 'mr' | 'test' | 'upload' | null; virtual?: boolean; fileName?: string } = {},
+    opts: { assetKind?: 'mr' | 'test' | 'upload' | null; virtual?: boolean; fileName?: string; bufferId?: string } = {},
   ) {
-    const bufferId = engine.addBuffer(buffer);
+    // already-registered buffers (e.g. a separation result) keep their id so the caller can match it
+    const bufferId = opts.bufferId ?? engine.addBuffer(buffer);
     const state = this.state;
     const tracks = state.tracks.map((t) => ({ ...t, clips: [...t.clips] }));
     let track = tracks.find((t) => t.kind === kind && (kind !== 'inst' || t.name === name));
@@ -939,7 +940,9 @@ class StudioStore {
       this.patchVr({ progress: 0.85, step: '스테레오 복원 · 정규화' });
       await new Promise((r) => setTimeout(r, 20));
       const resultBufferId = engine.addBuffer(buffer);
-      this.patchVr({ status: 'done', step: '', progress: 1, resultBufferId, stats, addedClipId: null });
+      // 이전 결과로 만든 클립은 addedClipId로 계속 기억해 둔다 — 같은 원곡을 다시 분리하면
+      // (자동/수동 모두) 그 클립을 새 결과로 바꾸고, 같은 자리에 클립을 또 쌓지 않는다(이중 재생 방지).
+      this.patchVr({ status: 'done', step: '', progress: 1, resultBufferId, stats });
       if (this.state.vocalRemove.autoAdd) this.addRemovalToTimeline(true);
       this.toast(
         `반주 분리 완료 · ${stats.mode === 'stereo' ? '센터 소거' : '모노 폴백'} · 중역 ${stats.bands.midDb.toFixed(1)}dB · ${(stats.elapsedMs / 1000).toFixed(1)}초`,
@@ -951,7 +954,11 @@ class StudioStore {
     }
   }
 
-  /** 분리된 반주를 2번 칼럼 MR 트랙에 적재한다. */
+  /**
+   * 분리된 반주를 2번 칼럼 MR 트랙에 적재한다.
+   * 같은 원곡으로 만든 이전 결과 클립이 아직 그대로(이름·길이·튠 그대로) 남아 있으면 새 결과로 바꿔 넣고,
+   * 아니면 재생 헤드 자리에 새 클립을 추가한다.
+   */
   addRemovalToTimeline(silent = false) {
     const vr = this.state.vocalRemove;
     const buf = vr.resultBufferId ? engine.getBuffer(vr.resultBufferId) : undefined;
@@ -960,7 +967,37 @@ class StudioStore {
       return;
     }
     const name = `${vr.sourceName ?? '원곡'} (MR)`;
-    this.addClip(buf, 'mr', name, this.state.playhead, { assetKind: 'mr', fileName: `${name}.wav` });
+    const old = vr.addedClipId ? findClipIn(this.state, vr.addedClipId) : null;
+    const untouched =
+      !!old &&
+      old.track.kind === 'mr' &&
+      old.clip.name === name &&
+      Math.abs(old.clip.duration - (vr.stats?.duration ?? old.clip.duration)) < 0.01 &&
+      (old.clip.pitchSemis ?? 0) === 0 &&
+      (old.clip.pitchCents ?? 0) === 0 &&
+      (old.clip.pitchSegments ?? []).length === 0 &&
+      (old.clip.tuneNotes ?? []).length === 0;
+    if (untouched && old) {
+      const bufferId = vr.resultBufferId as string;
+      const tracks = this.state.tracks.map((t) =>
+        t.id !== old.track.id
+          ? t
+          : {
+              ...t,
+              clips: t.clips.map((c) =>
+                c.id !== old.clip.id ? c : { ...c, bufferId, duration: buf.duration, offset: 0, name },
+              ),
+            },
+      );
+      this.commit({ tracks, selectedTrackId: old.track.id, selectedClipId: old.clip.id }, true);
+      if (!silent) this.toast(`MR 트랙의 ‘${name}’을 새 분리 결과로 바꿨습니다 · ${buf.duration.toFixed(1)}초`, 'ok');
+      return;
+    }
+    this.addClip(buf, 'mr', name, this.state.playhead, {
+      assetKind: 'mr',
+      fileName: `${name}.wav`,
+      bufferId: vr.resultBufferId ?? undefined,
+    });
     this.patchVr({ addedClipId: this.state.selectedClipId });
     if (!silent) this.toast(`‘${name}’을 MR 트랙에 넣었습니다 · ${buf.duration.toFixed(1)}초`, 'ok');
   }

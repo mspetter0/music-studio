@@ -207,10 +207,14 @@ def main():
         )
         result["steps"].append(("clips after manual-off run", clips_before2, "→", clip_count(page)))
         assert clip_count(page) == clips_before2, "자동 추가를 꺼 두면 클립이 늘면 안 됩니다"
+        result["steps"].append(("add button after re-run", page.locator("[data-test=vr-add]").inner_text()))
+        assert "추가됨" not in page.locator("[data-test=vr-add]").inner_text(), "새 결과는 아직 트랙에 없어야 합니다"
         page.locator("[data-test=vr-add]").click()
         page.wait_for_timeout(500)
         result["steps"].append(("clips after manual add", clips_before2, "→", clip_count(page)))
-        assert clip_count(page) == clips_before2 + 1, "수동 추가로 클립이 1개 늘어야 합니다"
+        # 같은 원곡의 새 결과는 같은 자리에 쌓지 않고 기존 결과 클립을 바꿔 넣는다(이중 재생 방지)
+        assert clip_count(page) == clips_before2, "같은 원곡 재분리는 클립을 겹쳐 쌓지 않아야 합니다"
+        assert "추가됨" in page.locator("[data-test=vr-add]").inner_text()
 
         # 수치 검증: 보컬(중앙 440Hz)은 크게 줄고, 반주(사이드 220Hz)는 유지
         result["assertions"] = {
@@ -261,6 +265,29 @@ def main():
         result["steps"].append(("desktop overflow px", page.evaluate("() => document.documentElement.scrollWidth - document.documentElement.clientWidth")))
         page.screenshot(path=str(SHOTS / "94-vr-desktop-full.png"))
         ctx.close()
+
+        # ------------------------- 4) 빈 타임라인에 수동으로 넣기(자동 추가 끔)
+        fctx = browser.new_context(viewport={"width": 1440, "height": 900}, accept_downloads=True)
+        f = fctx.new_page()
+        f.on("console", lambda msg: result["errors"].append(msg.text) if msg.type == "error" else None)
+        f.on("pageerror", lambda e: result["errors"].append("PAGEERROR: " + str(e)))
+        f.goto(f"http://127.0.0.1:{PORT}/", wait_until="networkidle")
+        f.wait_for_timeout(900)
+        f.locator("[data-test=vr-auto-add]").uncheck()
+        f.set_input_files("[data-test=vr-file-input]", str(stereo))
+        f.wait_for_function(
+            "() => document.querySelector('[data-test=vr-run]') && !document.querySelector('[data-test=vr-run]').disabled",
+            timeout=30000,
+        )
+        f.locator("[data-test=vr-run]").click()
+        f.wait_for_selector("[data-test=vr-result]", timeout=60000)
+        f.wait_for_timeout(400)
+        fresh_before = clip_count(f)
+        f.locator("[data-test=vr-add]").click()
+        f.wait_for_timeout(500)
+        result["steps"].append(("fresh manual add", fresh_before, "→", clip_count(f)))
+        assert fresh_before == 0 and clip_count(f) == 1, "수동 추가로 클립이 1개 생겨야 합니다"
+        fctx.close()
 
         # ------------------------------------------------------- mobile
         mctx = browser.new_context(

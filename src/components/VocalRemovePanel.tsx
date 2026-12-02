@@ -16,7 +16,11 @@ export function VocalRemovePanel() {
   const vr = state.vocalRemove;
   const inputRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
-  const added = !!vr.addedClipId && state.tracks.some((t) => t.clips.some((c) => c.id === vr.addedClipId));
+  const addedClip = vr.addedClipId
+    ? state.tracks.flatMap((t) => t.clips).find((c) => c.id === vr.addedClipId)
+    : undefined;
+  // 지금 결과가 실제로 MR 트랙에 올라가 있는지(예전 결과가 남아 있으면 다시 추가할 수 있다)
+  const added = !!addedClip && !!vr.resultBufferId && addedClip.bufferId === vr.resultBufferId;
   const busy = vr.status === 'running' || vr.status === 'loading';
 
   const pick = () => inputRef.current?.click();
