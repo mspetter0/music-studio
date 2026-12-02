@@ -132,6 +132,8 @@ with sync_playwright() as p:
     result["steps"].append(("mobile tabs", m.locator(".mobile-tabs button").count()))
     m.get_by_text("샘플 MR 생성", exact=False).first.click()
     m.wait_for_timeout(800)
+    m.get_by_text("가상 마이크로 테이크", exact=False).first.click()
+    m.wait_for_timeout(1000)
     m.locator(".mobile-tabs button").nth(1).click()
     m.wait_for_timeout(900)
     m.locator(".genre-chip", has_text="발라드").first.click()
