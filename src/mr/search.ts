@@ -209,12 +209,21 @@ export async function searchInstrumentals(query: string): Promise<MrSearchRespon
   return { results, via: 'Openverse · api.openverse.org' };
 }
 
-/** Fetches one instrumental file as a Blob (CORS-enabled hosts only). */
+/** Fetches one instrumental file as a Blob (CORS-enabled hosts only), retrying once on a CDN hiccup. */
 export async function fetchInstrumental(url: string): Promise<Blob> {
-  const res = await fetch(url, { mode: 'cors' });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const blob = await res.blob();
-  if (!blob.size) throw new Error('빈 파일');
-  if (blob.size > 45 * 1024 * 1024) throw new Error('파일이 너무 큽니다 (45MB 초과)');
-  return blob;
+  let lastError: Error | null = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const res = await fetch(url, { mode: 'cors' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      if (!blob.size) throw new Error('빈 파일');
+      if (blob.size > 45 * 1024 * 1024) throw new Error('파일이 너무 큽니다 (45MB 초과)');
+      return blob;
+    } catch (err) {
+      lastError = err as Error;
+      if (attempt === 0) await sleep(800);
+    }
+  }
+  throw lastError ?? new Error('다운로드 실패');
 }
