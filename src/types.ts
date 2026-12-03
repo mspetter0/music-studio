@@ -255,6 +255,18 @@ export type AIStatus = {
   result: AIResult | null;
 };
 
+/** 마이크가 실제로 적용한 설정(브라우저가 알려 주는 값 그대로). */
+export interface MicInfo {
+  label: string;
+  deviceId: string;
+  sampleRate: number;
+  channels: number;
+  echoCancellation: boolean | null;
+  noiseSuppression: boolean | null;
+  autoGainControl: boolean | null;
+  studioMode: boolean;
+}
+
 export interface StudioState {
   bpm: number;
   beatsPerBar: number;
@@ -268,6 +280,18 @@ export interface StudioState {
   isPlaying: boolean;
   isRecording: boolean;
   monitor: boolean;
+  /** 입력 게인 (리미터 앞단), 0.1 – 4 */
+  inputGain: number;
+  /** 스튜디오 마이크 모드: 에코 제거 · 노이즈 감쇄 · 자동 볼륨을 모두 끈다 */
+  studioMic: boolean;
+  /** 고른 입력 장치 ('' = 시스템 기본) */
+  micDeviceId: string;
+  /** 레벨 확인을 위해 마이크를 열어 둔 상태 */
+  meterOn: boolean;
+  micInfo: MicInfo | null;
+  micDevices: { deviceId: string; label: string }[];
+  inputPeakDb: number;
+  inputClip: boolean;
   selectedTrackId: string | null;
   selectedClipId: string | null;
   zoom: number; // pixels per second

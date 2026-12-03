@@ -283,6 +283,14 @@ function initialState(): StudioState {
     isPlaying: false,
     isRecording: false,
     monitor: false,
+    inputGain: 1,
+    studioMic: true,
+    micDeviceId: '',
+    meterOn: false,
+    micInfo: null,
+    micDevices: [],
+    inputPeakDb: -120,
+    inputClip: false,
     selectedTrackId: null,
     selectedClipId: null,
     zoom: 26,
@@ -477,10 +485,15 @@ class StudioStore {
       return;
     }
     try {
-      await engine.startRecording(this.state.monitor);
+      const status = await engine.startRecording({
+        deviceId: this.state.micDeviceId,
+        studioMode: this.state.studioMic,
+        gain: this.state.inputGain,
+        monitor: this.state.monitor,
+      });
       this.recStartPos = this.state.playhead;
       if (this.state.metronome) engine.startMetronome(this.state.bpm, this.state.metronomeVolume, this.state.beatsPerBar);
-      this.commit({ isRecording: true });
+      this.commit({ isRecording: true, micInfo: status, micDevices: this.state.micDevices });
       this.toast('녹음을 시작했습니다. 마이크 권한을 확인해 주세요.', 'info');
     } catch (err) {
       this.toast(`마이크를 열 수 없습니다: ${(err as Error).message} · ‘가상 마이크’로 테스트할 수 있습니다.`, 'err');
@@ -492,6 +505,7 @@ class StudioStore {
     const buffer = await engine.stopRecording();
     engine.stopMetronome();
     this.commit({ isRecording: false });
+    if (!this.state.monitor && !this.state.meterOn) engine.closeMic();
     if (!buffer || buffer.duration < 0.2) {
       this.toast('녹음된 오디오가 없습니다.', 'err');
       return;
@@ -500,18 +514,98 @@ class StudioStore {
       assetKind: null,
       virtual: false,
     });
-    this.toast(`테이크 저장 완료 · ${buffer.duration.toFixed(1)}초`, 'ok');
+    const peak = measureTakePeak(buffer);
+    this.toast(
+      `테이크 저장 완료 · ${buffer.duration.toFixed(1)}초 · ${(buffer.sampleRate / 1000).toFixed(1)}kHz · 피크 ${peak.toFixed(1)}dBFS`,
+      'ok',
+    );
   }
 
   cancelRecording() {
     engine.cancelRecording();
     engine.stopMetronome();
     this.commit({ isRecording: false });
+    if (!this.state.monitor && !this.state.meterOn) engine.closeMic();
   }
 
   setMonitor(on: boolean) {
     engine.setMonitor(on);
     this.commit({ monitor: on });
+    if (on && !engine.micOpen) void this.openMicForLevel();
+    else if (!on && !this.state.isRecording && !this.state.meterOn) engine.closeMic();
+  }
+
+  /** 마이크를 열어 녹음 전에 입력 레벨을 확인한다(레벨 확인 ↔ 끄기). */
+  async openMicForLevel(on = true): Promise<void> {
+    if (!on) {
+      engine.closeMic();
+      this.commit({ meterOn: false, micInfo: null, inputPeakDb: -120, inputClip: false });
+      return;
+    }
+    try {
+      const status = await engine.openMic({
+        deviceId: this.state.micDeviceId,
+        studioMode: this.state.studioMic,
+        gain: this.state.inputGain,
+        monitor: this.state.monitor,
+      });
+      engine.resetInputClip();
+      this.commit({ meterOn: true, micInfo: status, micDevices: await engine.listInputs(), inputClip: false });
+    } catch (err) {
+      this.commit({ meterOn: false });
+      this.toast(`마이크를 열 수 없습니다: ${(err as Error).message}`, 'err');
+    }
+  }
+
+  /** 입력 소리를 1.4초 듣고 게인을 −6dBFS 근처로 자동 조정한다. */
+  async autoInputGain() {
+    if (!engine.micOpen) await this.openMicForLevel(true);
+    const gain = await engine.autoInputGain(0.5);
+    this.commit({ inputGain: gain, inputClip: false });
+    this.toast(`입력 게인을 ${gain.toFixed(2)}× 로 맞췄습니다 (피크 −6dBFS 기준).`, 'ok');
+  }
+
+  setInputGain(value: number) {
+    const gain = clamp(value, 0.1, 4);
+    engine.setInputGain(gain);
+    this.commit({ inputGain: gain, inputClip: false });
+    engine.resetInputClip();
+  }
+
+  async setMicDevice(deviceId: string) {
+    this.commit({ micDeviceId: deviceId });
+    await this.reopenMic();
+  }
+
+  async setStudioMic(on: boolean) {
+    this.commit({ studioMic: on });
+    await this.reopenMic();
+  }
+
+  private async reopenMic() {
+    if (!engine.micOpen) return;
+    try {
+      const status = await engine.openMic({
+        deviceId: this.state.micDeviceId,
+        studioMode: this.state.studioMic,
+        gain: this.state.inputGain,
+        monitor: this.state.monitor,
+      });
+      engine.resetInputClip();
+      this.commit({ micInfo: status, inputClip: false });
+    } catch (err) {
+      this.toast(`마이크를 다시 열 수 없습니다: ${(err as Error).message}`, 'err');
+    }
+  }
+
+  async refreshMicDevices() {
+    const devices = await engine.listInputs();
+    this.commit({ micDevices: devices });
+  }
+
+  resetInputClip() {
+    engine.resetInputClip();
+    this.commit({ inputClip: false });
   }
 
   setInputLevel(level: number) {
@@ -2350,6 +2444,19 @@ async function renderMastered(project: StudioState, startGain: number) {
     m = engine.measure(buffer);
   }
   return { buffer, gain, lufs: m.lufs, peakDb: m.peakDb, rmsDb: m.rmsDb };
+}
+
+/** Peak of a recorded take in dBFS, shown in the save toast so a hot input is obvious. */
+function measureTakePeak(buffer: AudioBuffer): number {
+  let peak = 0;
+  for (let c = 0; c < buffer.numberOfChannels; c++) {
+    const d = buffer.getChannelData(c);
+    for (let i = 0; i < d.length; i++) {
+      const a = Math.abs(d[i]);
+      if (a > peak) peak = a;
+    }
+  }
+  return 20 * Math.log10(Math.max(peak, 1e-6));
 }
 
 function maxEnd(tracks: Track[]): number {
