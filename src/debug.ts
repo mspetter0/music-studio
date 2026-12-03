@@ -24,6 +24,8 @@ type DebugApi = {
   libraryWav: (index?: number) => Promise<string>;
   /** microphone session state: open, gain, monitor level, limiter, context rate */
   mic: () => Record<string, unknown>;
+  /** records the live master output (what the speakers receive) and returns it as a base64 WAV */
+  captureLive: (seconds?: number) => Promise<string>;
 };
 
 function toBase64(bytes: ArrayBuffer): string {
@@ -100,6 +102,33 @@ const api: DebugApi = {
     sampleRate: engine.ctx?.sampleRate ?? 0,
     status: engine.micStatus,
   }),
+  captureLive: async (seconds = 3) => {
+    const ctx = engine.ctx;
+    const out = engine.liveOutput;
+    if (!ctx || !out) throw new Error('not playing');
+    const dest = ctx.createMediaStreamDestination();
+    out.connect(dest);
+    const chunks: BlobPart[] = [];
+    const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : 'audio/webm';
+    const rec = new MediaRecorder(dest.stream, { mimeType: mime });
+    rec.ondataavailable = (e) => {
+      if (e.data.size) chunks.push(e.data);
+    };
+    const done = new Promise<Blob>((resolve) => {
+      rec.onstop = () => resolve(new Blob(chunks, { type: mime }));
+    });
+    rec.start(100);
+    await new Promise((r) => window.setTimeout(r, seconds * 1000));
+    rec.stop();
+    const blob = await done;
+    try {
+      out.disconnect(dest);
+    } catch {
+      /* noop */
+    }
+    const buffer = await engine.decodeFile(blob);
+    return blobBase64(encodeWav(buffer));
+  },
   libraryWav: async (index = 0) => {
     const item = store.state.library[index];
     if (!item) throw new Error('library is empty');

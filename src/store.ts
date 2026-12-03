@@ -737,8 +737,11 @@ class StudioStore {
           assetKind: 'upload',
           fileName: file.name,
         });
+        // 들여온 파일이 얼마나 뜨거운지 바로 보여 준다(0dBFS 정규화 파일이 흔하다).
+        const peakDb = 20 * Math.log10(Math.max(peakOfBuffer(buffer), 1e-6));
         this.toast(
-          `${file.name} · ${buffer.duration.toFixed(1)}초 ${kind === 'vocal' ? '보컬' : 'MR'} 트랙에 추가됨`,
+          `${file.name} · ${buffer.duration.toFixed(1)}초 · ${(buffer.sampleRate / 1000).toFixed(1)}kHz ` +
+            `${buffer.numberOfChannels}ch · 피크 ${peakDb.toFixed(1)}dBFS · ${kind === 'vocal' ? '보컬' : 'MR'} 트랙에 추가됨`,
           'ok',
         );
       } catch (err) {
@@ -2447,6 +2450,18 @@ async function renderMastered(project: StudioState, startGain: number) {
 }
 
 /** Peak of a recorded take in dBFS, shown in the save toast so a hot input is obvious. */
+function peakOfBuffer(buffer: AudioBuffer): number {
+  let peak = 0;
+  for (let c = 0; c < buffer.numberOfChannels; c++) {
+    const d = buffer.getChannelData(c);
+    for (let i = 0; i < d.length; i++) {
+      const a = Math.abs(d[i]);
+      if (a > peak) peak = a;
+    }
+  }
+  return peak;
+}
+
 function measureTakePeak(buffer: AudioBuffer): number {
   let peak = 0;
   for (let c = 0; c < buffer.numberOfChannels; c++) {
