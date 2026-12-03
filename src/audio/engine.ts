@@ -10,10 +10,18 @@ const WORKLET_URL = `${import.meta.env.BASE_URL}pitch-shifter.js`;
 const dbToGain = (db: number) => Math.pow(10, db / 20);
 const dbFromLin = (lin: number) => 20 * Math.log10(Math.max(lin, 1e-6));
 
-/** tanh-style transfer curve that is linear up to ~70% of the ceiling and never exceeds it. */
-function softClipCurve(ceiling: number, points = 2048): Float32Array {
+/**
+ * tanh-style transfer curve that never exceeds `ceiling`.
+ *
+ * `kneeFrac` is where the curve starts to bend: everything below it is passed through
+ * bit-exactly. The old 0.7 default bent a full-scale file from −3.1 dBFS up, which is audible
+ * as a rough edge on any loud source (an uploaded vocal normalised to 0 dBFS spends most of its
+ * peaks in that zone). Protection against overs should come from the look-ahead limiter; this
+ * curve is only the last resort for browsers without AudioWorklet, so it stays nearly linear.
+ */
+function softClipCurve(ceiling: number, points = 2048, kneeFrac = 0.7): Float32Array {
   const curve = new Float32Array(points);
-  const knee = ceiling * 0.7;
+  const knee = ceiling * kneeFrac;
   const room = ceiling - knee;
   for (let i = 0; i < points; i++) {
     const x = (i / (points - 1)) * 2 - 1;
@@ -57,6 +65,9 @@ interface LiveGraph {
 
 /** -0.5 dBFS: the take never reaches full scale, so nothing downstream can clip on it. */
 export const RECORD_CEILING = 0.944;
+
+/** Master output ceiling (−0.0009 dBFS). Full-scale material passes through untouched. */
+export const OUTPUT_CEILING = 0.9999;
 
 export interface MicOptions {
   /** '' or a deviceId from `listInputs()` — an external mic / audio interface on a PC */
@@ -277,16 +288,41 @@ export class AudioEngine {
     analyser.smoothingTimeConstant = 0.4;
 
     // 마지막 안전장치: 어떤 모드에서도 ±1.0을 넘는 샘플이 스피커나 WAV 로 나가지 않는다.
-    // 0.9 아래는 완전히 선형이라 정상 음원의 음색은 바뀌지 않고, 넘칠 때만 부드럽게 눌린다.
-    const guard = ctx.createWaveShaper();
-    guard.curve = softClipCurve(0.995) as Float32Array<ArrayBuffer>;
-    guard.oversample = '4x';
+    // 룩어헤드 리미터는 천장(0.9999) 아래에서 **완전히 선형**이라 정상 음원의 음색·레벨을
+    // 건드리지 않고, 천장에 닿는 순간만 게인을 내린다. (예전에는 0.7부터 휘는 웨이브셰이퍼가
+    // 상시로 물려 있어서 0dBFS로 정규화된 업로드 파일이 정점마다 왜곡됐다.)
+    let outLimiter: AudioWorkletNode | null = null;
+    if (opts.worklet) {
+      try {
+        outLimiter = new AudioWorkletNode(ctx, 'record-limiter', {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+          channelCount: 2,
+          channelCountMode: 'explicit',
+          processorOptions: { ceiling: OUTPUT_CEILING, lookahead: 0.003 },
+        });
+        // processorOptions 는 AudioParam 을 바꾸지 않는다 — 기본값(0.944)에 머물지 않도록 직접 설정
+        outLimiter.parameters.get('ceiling')?.setValueAtTime(OUTPUT_CEILING, 0);
+        outLimiter.parameters.get('lookahead')?.setValueAtTime(0.003, 0);
+      } catch {
+        outLimiter = null;
+      }
+    }
 
     masterIn.connect(masterLow).connect(masterMid).connect(masterHigh).connect(masterComp);
     masterComp.connect(masterGain);
     masterGain.connect(masterLimiter);
-    masterLimiter.connect(guard);
-    guard.connect(analyser);
+    if (outLimiter) {
+      masterLimiter.connect(outLimiter);
+      outLimiter.connect(analyser);
+    } else {
+      const guard = ctx.createWaveShaper();
+      guard.curve = softClipCurve(OUTPUT_CEILING, 2048, 0.985) as Float32Array<ArrayBuffer>;
+      guard.oversample = 'none';
+      masterLimiter.connect(guard);
+      guard.connect(analyser);
+    }
     analyser.connect(ctx.destination);
 
     const convolver = ctx.createConvolver();
@@ -317,8 +353,11 @@ export class AudioEngine {
           gate = new AudioWorkletNode(ctx, 'noise-gate', {
             numberOfInputs: 1,
             numberOfOutputs: 1,
-            outputChannelCount: [1],
-            channelCount: 1,
+            // 스테레오 보존: 예전에는 [1] 이라 보컬 트랙이 모노로 다운믹스됐다
+            // (스테레오로 넓힌 보컬이 콤 필터링으로 얇아지고 좌우가 사라졌다).
+            outputChannelCount: [2],
+            channelCount: 2,
+            channelCountMode: 'explicit',
           });
           const thresh = track.fx.gate.on ? track.fx.gate.threshold : -90;
           (gate.parameters.get('threshold') as AudioParam).value = thresh;
@@ -330,7 +369,11 @@ export class AudioEngine {
       }
 
       const hp = ctx.createBiquadFilter();
-      hp.type = 'highpass';
+      // 가공 없는 모드(mix / A/B 원본)에서는 하이패스도 걸지 않는다 — 게인이 0dB인 피킹 필터는
+      // 전달함수가 정확히 1이라 파형까지 그대로 통과한다(업로드 파일을 '원본 그대로' 내보낼 때
+      // 저역 피크가 0.3dB 깎이던 손실이 없어진다).
+      hp.type = trackFx ? 'highpass' : 'peaking';
+      hp.gain.value = 0;
       hp.frequency.value = trackFx && track.fx.highpass > 24 ? track.fx.highpass : 20;
       hp.Q.value = 0.7;
       head.connect(hp);
@@ -478,8 +521,10 @@ export class AudioEngine {
             const shifter = new AudioWorkletNode(ctx, 'pitch-shifter', {
               numberOfInputs: 1,
               numberOfOutputs: 1,
-              outputChannelCount: [1],
-              channelCount: 1,
+              // 스테레오 유지: 두 채널이 같은 그레인 위상을 공유해 위상이 틀어지지 않는다
+              outputChannelCount: [2],
+              channelCount: 2,
+              channelCountMode: 'explicit',
               processorOptions: { ratios: curve, hop: 0.01, offset: 0 },
             });
             shifter.port.postMessage({ type: 'curve', ratios: curve, hop: 0.01, offset: 0 });
@@ -626,6 +671,11 @@ export class AudioEngine {
     return this.playing;
   }
 
+  /** 마지막 출력단 analyser — 테스트가 스피커로 나가는 실제 소리를 녹음해 검사한다. */
+  get liveOutput(): AnalyserNode | null {
+    return this.live?.analyser ?? null;
+  }
+
   getPlayhead(): number {
     if (!this.playing || !this.ctx) return this.playFrom;
     return this.playFrom + Math.max(0, this.ctx.currentTime - this.playAt);
@@ -647,6 +697,8 @@ export class AudioEngine {
       chain.low.gain.setTargetAtTime(fx ? track.fx.eq.low : 0, now, 0.03);
       chain.mid.gain.setTargetAtTime(fx ? track.fx.eq.mid : 0, now, 0.03);
       chain.high.gain.setTargetAtTime(fx ? track.fx.eq.high : 0, now, 0.03);
+      chain.hp.type = fx ? 'highpass' : 'peaking';
+      chain.hp.gain.setTargetAtTime(0, now, 0.03);
       chain.hp.frequency.setTargetAtTime(fx && track.fx.highpass > 24 ? track.fx.highpass : 20, now, 0.03);
       chain.comp.threshold.setTargetAtTime(fx && track.fx.comp.on ? track.fx.comp.threshold : 0, now, 0.03);
       chain.comp.ratio.setTargetAtTime(fx && track.fx.comp.on ? track.fx.comp.ratio : 1, now, 0.03);
