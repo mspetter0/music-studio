@@ -1,10 +1,13 @@
 /**
  * STUDIO 4 audio worklets.
- *  - pitch-shifter: two-head delay-line granular pitch shifter (length preserving)
- *    driven by a per-10ms ratio curve sent from the main thread.
- *  - noise-gate: envelope-following gate with attack/release smoothing.
- *  - record-limiter: look-ahead brickwall limiter that keeps the recorded take under the
- *    ceiling, so a hot external mic / audio interface can never clip the file.
+ *  - pitch-shifter: two-grain delay-line pitch shifter (length preserving), driven by a
+ *    per-10 ms ratio curve sent from the main thread. The two read heads sit half a grain apart
+ *    and are cross-faded with raised-cosine windows whose sum is 1, so the seam falls where a
+ *    head's weight is 0 and the overlap never changes the level. Stereo is preserved (both
+ *    channels share the grain phase).
+ *  - noise-gate: envelope-following gate with attack/release smoothing (stereo-linked).
+ *  - record-limiter: look-ahead brickwall limiter, used for the take and for the master output;
+ *    linear below its ceiling.
  *  - record-tap: hands the raw float samples of the input to the main thread in blocks, so a
  *    take is stored as PCM exactly as it was captured (no lossy codec, no 0 dBFS clamp).
  */
@@ -27,7 +30,8 @@ class PitchShifterProcessor extends AudioWorkletProcessor {
     this.ratios = null;
     this.hop = 0.01;
     this.offset = 0;
-    this.grain = Math.max(128, Math.floor(sampleRate * GRAIN_SECONDS));
+    const po0 = (options && options.processorOptions) || {};
+    this.grain = Math.max(128, Math.floor(sampleRate * (po0.grain || GRAIN_SECONDS)));
     // The curve can arrive with the constructor: offline renders start immediately and a
     // port message posted afterwards may be delivered too late (first render would be dry).
     const po = (options && options.processorOptions) || null;
@@ -78,28 +82,36 @@ class PitchShifterProcessor extends AudioWorkletProcessor {
       for (let c = 0; c < output.length; c++) output[c].fill(0);
       return true;
     }
-    while (this.bufs.length < input.length) this.bufs.push(new Float32Array(this.size));
+    const chans = Math.max(input.length, output.length);
+    while (this.bufs.length < chans) this.bufs.push(new Float32Array(this.size));
     const mix = parameters.mix ? parameters.mix[0] : 1;
     const frames = output[0].length;
     const L = this.grain;
+    const half = L * 0.5;
     const sr = sampleRate;
+    const inCh = input.length;
 
     for (let i = 0; i < frames; i++) {
       const ratio = this.ratioAt(this.offset + this.frame / sr);
       this.phase += 1 - ratio;
       if (this.phase >= L) this.phase -= L;
       else if (this.phase < 0) this.phase += L;
-      const g = this.phase / L;
-      const w1 = Math.cos((g * Math.PI) / 2);
-      const w2 = Math.sin((g * Math.PI) / 2);
-      const d1 = this.phase;
-      const d2 = this.phase + L;
-      const chCount = Math.min(input.length, output.length);
-      for (let c = 0; c < chCount; c++) {
+      // Two grains half a grain apart. Each read head has weight 0 exactly where it wraps back,
+      // and the weights sum to 1, so neither the seam nor the overlap changes the level.
+      // (The old structure put the second head a full grain away and cross-faded with sin/cos:
+      // at every wrap a full grain of audio was swapped in at weight 1, which showed up as a
+      // comb-filtered, ~5 dB louder, "broken" vocal.)
+      const ph1 = this.phase;
+      const ph2 = this.phase < half ? this.phase + half : this.phase - half;
+      const w1 = 0.5 - 0.5 * Math.cos((2 * Math.PI * ph1) / L);
+      const w2 = 1 - w1;
+      for (let c = 0; c < chans; c++) {
         const buf = this.bufs[c];
-        buf[this.w] = input[c][i];
-        const shifted = this.read(buf, d1) * w1 + this.read(buf, d2) * w2;
-        output[c][i] = input[c][i] * (1 - mix) + shifted * mix;
+        const src = input[c % inCh];
+        const dry = src ? src[i] : 0;
+        buf[this.w] = dry;
+        const shifted = this.read(buf, ph1) * w1 + this.read(buf, ph2) * w2;
+        output[c][i] = dry * (1 - mix) + shifted * mix;
       }
       this.w = (this.w + 1) & this.mask;
       this.frame++;
@@ -127,26 +139,32 @@ class NoiseGateProcessor extends AudioWorkletProcessor {
   process(inputs, outputs, parameters) {
     const input = inputs[0];
     const output = outputs[0];
-    if (!input || input.length === 0) return true;
+    if (!input || input.length === 0) {
+      for (let c = 0; c < output.length; c++) output[c].fill(0);
+      return true;
+    }
     const threshDb = parameters.threshold[0];
     const thresh = Math.pow(10, threshDb / 20);
     const floor = parameters.floor ? parameters.floor[0] : 0;
     const frames = output[0].length;
-    const chCount = Math.min(input.length, output.length);
+    const inCh = input.length;
 
     for (let i = 0; i < frames; i++) {
       let peak = 0;
-      for (let c = 0; c < chCount; c++) {
+      for (let c = 0; c < inCh; c++) {
         const v = Math.abs(input[c][i]);
         if (v > peak) peak = v;
       }
-      // envelope follower
+      // envelope follower (one linked envelope for left and right, so the image never leans)
       this.env = peak > this.env ? peak : this.env * this.release + peak * (1 - this.release);
       const target = this.env > thresh ? 1 : 0;
       const coeff = target > this.gain ? this.attack : this.release;
       this.gain = this.gain * coeff + target * (1 - coeff);
       const g = floor + (1 - floor) * this.gain;
-      for (let c = 0; c < chCount; c++) output[c][i] = input[c][i] * g;
+      for (let c = 0; c < output.length; c++) {
+        const src = input[c % inCh];
+        output[c][i] = src[i] * g;
+      }
     }
     return true;
   }
