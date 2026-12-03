@@ -8,6 +8,21 @@ import { uid } from './wav';
 
 const WORKLET_URL = `${import.meta.env.BASE_URL}pitch-shifter.js`;
 const dbToGain = (db: number) => Math.pow(10, db / 20);
+const dbFromLin = (lin: number) => 20 * Math.log10(Math.max(lin, 1e-6));
+
+/** tanh-style transfer curve that is linear up to ~70% of the ceiling and never exceeds it. */
+function softClipCurve(ceiling: number, points = 2048): Float32Array {
+  const curve = new Float32Array(points);
+  const knee = ceiling * 0.7;
+  const room = ceiling - knee;
+  for (let i = 0; i < points; i++) {
+    const x = (i / (points - 1)) * 2 - 1;
+    const a = Math.abs(x);
+    const y = a <= knee ? a : knee + room * Math.tanh((a - knee) / room);
+    curve[i] = Math.sign(x) * Math.min(ceiling, y);
+  }
+  return curve;
+}
 const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
 
 interface TrackChain {
@@ -40,6 +55,43 @@ interface LiveGraph {
   sources: AudioBufferSourceNode[];
 }
 
+/** -0.5 dBFS: the take never reaches full scale, so nothing downstream can clip on it. */
+export const RECORD_CEILING = 0.944;
+
+export interface MicOptions {
+  /** '' or a deviceId from `listInputs()` — an external mic / audio interface on a PC */
+  deviceId: string;
+  /** true: 에코 제거 · 노이즈 감쇄 · 자동 볼륨을 모두 끈다 (음악 녹음 기본값) */
+  studioMode: boolean;
+  /** input gain before the limiter, 0.1 – 4 */
+  gain: number;
+  monitor: boolean;
+}
+
+export interface MicStatus {
+  label: string;
+  deviceId: string;
+  sampleRate: number;
+  channels: number;
+  echoCancellation: boolean | null;
+  noiseSuppression: boolean | null;
+  autoGainControl: boolean | null;
+  studioMode: boolean;
+}
+
+interface MicSession {
+  stream: MediaStream;
+  source: MediaStreamAudioSourceNode;
+  gain: GainNode;
+  analyser: AnalyserNode;
+  limiter: AudioWorkletNode | null;
+  tail: AudioNode;
+  monitorGain: GainNode;
+  deviceId: string;
+  studioMode: boolean;
+  status: MicStatus;
+}
+
 export class AudioEngine {
   ctx: AudioContext | null = null;
   buffers = new Map<string, AudioBuffer>();
@@ -58,11 +110,20 @@ export class AudioEngine {
   private metroBpm = 100;
   private metroVol = 0.5;
   private metroBars = 4;
-  private stream: MediaStream | null = null;
+  private mic: MicSession | null = null;
+  private micOptions: MicOptions = { deviceId: '', studioMode: true, gain: 1, monitor: false };
+  private recTap: AudioWorkletNode | null = null;
+  private recWorklet = false;
+  private recBlocks: Float32Array[][] = [];
+  private recFrames = 0;
+  private recChannels = 0;
+  private isRecording = false;
   private recorder: MediaRecorder | null = null;
   private recordChunks: BlobPart[] = [];
-  private monitorGain: GainNode | null = null;
-  private inputAnalyser: AnalyserNode | null = null;
+  private inputPeakHold = 0;
+  private inputClip = false;
+  /** the first ~250 ms after the mic opens carry a click/pop that is not the user's level */
+  private clipIgnoreUntil = 0;
   private workletReady = false;
   private smoothPeak = 0;
   private smoothRms = 0;
@@ -215,10 +276,17 @@ export class AudioEngine {
     analyser.fftSize = 2048;
     analyser.smoothingTimeConstant = 0.4;
 
+    // 마지막 안전장치: 어떤 모드에서도 ±1.0을 넘는 샘플이 스피커나 WAV 로 나가지 않는다.
+    // 0.9 아래는 완전히 선형이라 정상 음원의 음색은 바뀌지 않고, 넘칠 때만 부드럽게 눌린다.
+    const guard = ctx.createWaveShaper();
+    guard.curve = softClipCurve(0.995) as Float32Array<ArrayBuffer>;
+    guard.oversample = '4x';
+
     masterIn.connect(masterLow).connect(masterMid).connect(masterHigh).connect(masterComp);
     masterComp.connect(masterGain);
     masterGain.connect(masterLimiter);
-    masterLimiter.connect(analyser);
+    masterLimiter.connect(guard);
+    guard.connect(analyser);
     analyser.connect(ctx.destination);
 
     const convolver = ctx.createConvolver();
@@ -703,23 +771,304 @@ export class AudioEngine {
 
   /* ------------------------------------------------------------ recording */
 
-  async startRecording(monitor: boolean): Promise<void> {
+  /**
+   * Microphone session. The input is opened once and reused for level check, recording and
+   * monitoring, so the chain is always the same one the user hears and the file receives:
+   *
+   *   mic → 입력 게인 → (미터) ─┐
+   *                    └→ 리미터 → 녹음 탭(PCM) · 모니터
+   *
+   * Nothing is recorded through a lossy codec any more: the take is captured as raw float
+   * samples at the audio context rate and written straight to a WAV, so the header, the sample
+   * rate and the waveform always agree with what the microphone produced.
+   */
+  async openMic(opts: Partial<MicOptions> = {}): Promise<MicStatus> {
     const ctx = await this.ensure();
-    if (!navigator.mediaDevices?.getUserMedia) throw new Error('이 브라우저에서는 마이크를 사용할 수 없습니다.');
-    this.stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 },
-    });
-    const source = ctx.createMediaStreamSource(this.stream);
-    const dest = ctx.createMediaStreamDestination();
-    source.connect(dest);
-    this.inputAnalyser = ctx.createAnalyser();
-    this.inputAnalyser.fftSize = 1024;
-    source.connect(this.inputAnalyser);
-    if (monitor) {
-      this.monitorGain = ctx.createGain();
-      this.monitorGain.gain.value = 0.9;
-      source.connect(this.monitorGain).connect(ctx.destination);
+    this.micOptions = { ...this.micOptions, ...opts };
+    const want = this.micOptions;
+    if (this.mic) {
+      if (this.mic.deviceId === (want.deviceId ?? '') && this.mic.studioMode === want.studioMode) {
+        this.setInputGain(want.gain);
+        this.setMonitor(!!want.monitor);
+        return this.mic.status;
+      }
+      this.closeMic();
     }
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('이 브라우저에서는 마이크를 사용할 수 없습니다.');
+
+    // 음악 녹음용 제약: 브라우저의 통화용 DSP(에코 제거·노이즈 감쇄·자동 볼륨)는 외부 마이크의
+    // 소리를 찌그러뜨리므로 기본값은 "스튜디오 모드"(모두 끔)다. 스튜디오 모드를 끄면 통화용
+    // 처리를 그대로 쓴다(스피커로 모니터링할 때의 하울링 방지용).
+    const studio = want.studioMode !== false;
+    const audio: MediaTrackConstraints = studio
+      ? {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: { ideal: 1 },
+        }
+      : { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+    if (want.deviceId) audio.deviceId = { exact: want.deviceId };
+
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio });
+    } catch (err) {
+      // a remembered device that is now unplugged must not lock the user out of the mic
+      if (want.deviceId) {
+        delete audio.deviceId;
+        stream = await navigator.mediaDevices.getUserMedia({ audio });
+      } else {
+        throw err;
+      }
+    }
+    const track = stream.getAudioTracks()[0] ?? null;
+    const settings = (track?.getSettings?.() ?? {}) as MediaTrackSettings & {
+      echoCancellation?: boolean;
+      noiseSuppression?: boolean;
+      autoGainControl?: boolean;
+    };
+    const source = ctx.createMediaStreamSource(stream);
+
+    const gain = ctx.createGain();
+    gain.gain.value = clamp(want.gain ?? 1, 0.1, 4);
+    source.connect(gain);
+
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 2048;
+    analyser.smoothingTimeConstant = 0;
+    gain.connect(analyser); // 미터는 리미터 앞단: 입력이 실제로 얼마나 뜨거운지 보여 준다
+
+    let limiter: AudioWorkletNode | null = null;
+    const workletOk = await this.ensureWorklet(ctx);
+    if (workletOk) {
+      try {
+        limiter = new AudioWorkletNode(ctx, 'record-limiter', {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+          channelCount: 2,
+          channelCountMode: 'max',
+          processorOptions: { ceiling: RECORD_CEILING },
+        });
+      } catch {
+        limiter = null;
+      }
+    }
+    let tail: AudioNode;
+    if (limiter) {
+      gain.connect(limiter);
+      tail = limiter;
+    } else {
+      // 폴백: WaveShaper 소프트 클리핑 + 컴프레서 (Worklet 을 못 쓰는 브라우저)
+      const shaper = ctx.createWaveShaper();
+      shaper.curve = softClipCurve(RECORD_CEILING) as Float32Array<ArrayBuffer>;
+      shaper.oversample = '4x';
+      const comp = ctx.createDynamicsCompressor();
+      comp.threshold.value = dbFromLin(RECORD_CEILING) - 3;
+      comp.ratio.value = 20;
+      comp.knee.value = 3;
+      comp.attack.value = 0.001;
+      comp.release.value = 0.1;
+      gain.connect(comp).connect(shaper);
+      tail = shaper;
+    }
+
+    const monitorGain = ctx.createGain();
+    monitorGain.gain.value = 0;
+    const monitorComp = ctx.createDynamicsCompressor(); // 하울링/귀 보호
+    monitorComp.threshold.value = -12;
+    monitorComp.ratio.value = 8;
+    monitorComp.attack.value = 0.002;
+    monitorComp.release.value = 0.15;
+    tail.connect(monitorComp).connect(monitorGain).connect(ctx.destination);
+
+    this.mic = {
+      stream,
+      source,
+      gain,
+      analyser,
+      limiter,
+      tail,
+      monitorGain,
+      deviceId: want.deviceId ?? '',
+      studioMode: studio,
+      status: {
+        label: track?.label ?? '',
+        deviceId: settings.deviceId ?? '',
+        sampleRate: ctx.sampleRate,
+        channels: settings.channelCount ?? track?.getSettings?.().channelCount ?? 1,
+        echoCancellation: settings.echoCancellation ?? null,
+        noiseSuppression: settings.noiseSuppression ?? null,
+        autoGainControl: settings.autoGainControl ?? null,
+        studioMode: studio,
+      },
+    };
+    this.clipIgnoreUntil = performance.now() + 250;
+    this.setMonitor(!!want.monitor);
+    return this.mic.status;
+  }
+
+  get micStatus(): MicStatus | null {
+    return this.mic?.status ?? null;
+  }
+
+  get micOpen(): boolean {
+    return this.mic !== null;
+  }
+
+  async listInputs(): Promise<{ deviceId: string; label: string }[]> {
+    if (!navigator.mediaDevices?.enumerateDevices) return [];
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    return devices
+      .filter((d) => d.kind === 'audioinput')
+      .map((d, i) => ({ deviceId: d.deviceId, label: d.label || `입력 ${i + 1}` }));
+  }
+
+  setInputGain(value: number): void {
+    const gain = clamp(value, 0.1, 4);
+    this.micOptions = { ...this.micOptions, gain };
+    if (this.mic) this.mic.gain.gain.setTargetAtTime(gain, this.ctx?.currentTime ?? 0, 0.01);
+  }
+
+  get inputGain(): number {
+    return this.micOptions.gain;
+  }
+
+  setMonitor(on: boolean): void {
+    this.micOptions = { ...this.micOptions, monitor: on };
+    if (!this.mic) return;
+    this.mic.monitorGain.gain.setTargetAtTime(on ? 0.85 : 0, this.ctx?.currentTime ?? 0, 0.02);
+  }
+
+  closeMic(): void {
+    const mic = this.mic;
+    this.mic = null;
+    if (!mic) return;
+    try {
+      mic.stream.getTracks().forEach((t) => t.stop());
+    } catch {
+      /* noop */
+    }
+    for (const node of [mic.source, mic.gain, mic.analyser, mic.limiter, mic.tail, mic.monitorGain]) {
+      try {
+        node?.disconnect();
+      } catch {
+        /* noop */
+      }
+    }
+  }
+
+  /** 모니터 출력 게인(0 = 꺼짐) — 기본값이 꺼짐인지 테스트가 확인한다. */
+  get monitorLevel(): number {
+    return this.mic?.monitorGain.gain.value ?? 0;
+  }
+
+  /** 리미터(또는 폴백 보호단)가 실제로 물려 있는지. */
+  get limiterActive(): boolean {
+    return !!this.mic?.limiter;
+  }
+
+  /** Peak of the signal going into the limiter, so a hot external mic is visible before the take. */
+  getInputPeak(): { peak: number; db: number; clipped: boolean } {
+    const mic = this.mic;
+    if (!mic) return { peak: 0, db: -120, clipped: false };
+    const warming = performance.now() < this.clipIgnoreUntil;
+    const data = new Float32Array(mic.analyser.fftSize);
+    mic.analyser.getFloatTimeDomainData(data);
+    let peak = 0;
+    for (let i = 0; i < data.length; i++) {
+      const a = Math.abs(data[i]);
+      if (a > peak) peak = a;
+    }
+    this.inputPeakHold = Math.max(peak, this.inputPeakHold * 0.92);
+    if (!warming && peak >= 0.99) this.inputClip = true;
+    return {
+      peak: this.inputPeakHold,
+      db: 20 * Math.log10(Math.max(peak, 1e-5)),
+      clipped: this.inputClip || (!warming && peak >= 0.99),
+    };
+  }
+
+  /**
+   * Watches the input for ~1.4 s and sets the gain so the loudest moment lands near `target`
+   * (−6 dBFS by default). A hot external mic/interface is back in the safe zone in one click.
+   */
+  async autoInputGain(target = 0.5): Promise<number> {
+    const mic = this.mic;
+    if (!mic) return this.micOptions.gain;
+    const data = new Float32Array(mic.analyser.fftSize);
+    let peak = 0;
+    const until = performance.now() + 1400;
+    while (performance.now() < until) {
+      mic.analyser.getFloatTimeDomainData(data);
+      for (let i = 0; i < data.length; i++) {
+        const a = Math.abs(data[i]);
+        if (a > peak) peak = a;
+      }
+      await new Promise((r) => window.setTimeout(r, 60));
+    }
+    const current = this.micOptions.gain;
+    if (peak < 1e-4) return current;
+    const next = clamp(current * (target / peak), 0.2, 2);
+    this.setInputGain(Number(next.toFixed(2)));
+    this.resetInputClip();
+    return this.micOptions.gain;
+  }
+
+  resetInputClip(): void {
+    this.inputClip = false;
+    this.inputPeakHold = 0;
+    this.clipIgnoreUntil = Math.max(this.clipIgnoreUntil, performance.now() + 150);
+  }
+
+  getInputLevel(): number {
+    const { db } = this.getInputPeak();
+    return clamp((db + 60) / 60, 0, 1);
+  }
+
+  async startRecording(opts: Partial<MicOptions> = {}): Promise<MicStatus> {
+    const ctx = await this.ensure();
+    const status = await this.openMic({ ...opts, monitor: opts.monitor ?? this.micOptions.monitor });
+    this.resetInputClip();
+    this.recBlocks = [];
+    this.recFrames = 0;
+    this.recChannels = 0;
+    const mic = this.mic!;
+
+    // 1순위: 리미터 뒤의 원음(float)을 그대로 받아 PCM 테이크로 만든다 (코덱·클램프 없음)
+    if (mic.limiter) {
+      try {
+        const tap = new AudioWorkletNode(ctx, 'record-tap', {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [1],
+          channelCountMode: 'max',
+          processorOptions: { blockFrames: Math.round(ctx.sampleRate * 0.085) },
+        });
+        tap.port.onmessage = (event) => {
+          const d = event.data || {};
+          if (d.type !== 'block' || !d.ch) return;
+          const chans = d.ch as Float32Array[];
+          this.recBlocks.push(chans);
+          this.recChannels = Math.max(this.recChannels, chans.length);
+          this.recFrames += d.frames as number;
+        };
+        mic.tail.connect(tap);
+        this.recTap = tap;
+        this.recWorklet = true;
+        this.isRecording = true;
+        return status;
+      } catch (err) {
+        console.warn('record-tap unavailable, falling back to MediaRecorder:', err);
+        this.recTap = null;
+        this.recWorklet = false;
+      }
+    }
+
+    // 폴백: MediaRecorder (리미터 뒤단이므로 0 dBFS 클램프는 이미 막혀 있다)
+    const dest = ctx.createMediaStreamDestination();
+    mic.tail.connect(dest);
     const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : 'audio/webm';
     this.recorder = new MediaRecorder(dest.stream, { mimeType: mime });
     this.recordChunks = [];
@@ -727,45 +1076,66 @@ export class AudioEngine {
       if (e.data.size > 0) this.recordChunks.push(e.data);
     };
     this.recorder.start(200);
+    this.isRecording = true;
+    return status;
   }
 
-  setMonitor(on: boolean): void {
-    if (!this.ctx || !this.stream) return;
-    if (on && !this.monitorGain) {
-      const source = this.ctx.createMediaStreamSource(this.stream);
-      this.monitorGain = this.ctx.createGain();
-      this.monitorGain.gain.value = 0.9;
-      source.connect(this.monitorGain).connect(this.ctx.destination);
-    } else if (!on && this.monitorGain) {
+  get isRecordingActive(): boolean {
+    return this.isRecording;
+  }
+
+  /** Stops the take and returns it as a buffer at the context's real sample rate. */
+  async stopRecording(): Promise<AudioBuffer | null> {
+    if (!this.isRecording) return null;
+    this.isRecording = false;
+    const ctx = this.ctx;
+
+    if (this.recWorklet && this.recTap && ctx) {
+      const tap = this.recTap;
+      // 마지막으로 차던 블록까지 확실히 받아낸다
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          resolve();
+        };
+        tap.port.onmessage = (event) => {
+          const d = event.data || {};
+          if (d.type === 'block' && d.ch) {
+            const chans = d.ch as Float32Array[];
+            this.recBlocks.push(chans);
+            this.recChannels = Math.max(this.recChannels, chans.length);
+            this.recFrames += d.frames as number;
+          } else if (d.type === 'flushed') {
+            finish();
+          }
+        };
+        tap.port.postMessage({ type: 'flush' });
+        window.setTimeout(finish, 400);
+      });
       try {
-        this.monitorGain.disconnect();
+        this.mic?.tail.disconnect(tap);
       } catch {
         /* noop */
       }
-      this.monitorGain = null;
+      this.recTap = null;
+      this.recWorklet = false;
+      const buffer = this.assembleTake();
+      this.recBlocks = [];
+      this.recFrames = 0;
+      this.recChannels = 0;
+      return buffer;
     }
-  }
 
-  getInputLevel(): number {
-    if (!this.inputAnalyser) return 0;
-    const data = new Float32Array(this.inputAnalyser.fftSize);
-    this.inputAnalyser.getFloatTimeDomainData(data);
-    let peak = 0;
-    for (let i = 0; i < data.length; i++) peak = Math.max(peak, Math.abs(data[i]));
-    const db = 20 * Math.log10(Math.max(peak, 1e-5));
-    return clamp((db + 60) / 60, 0, 1);
-  }
-
-  async stopRecording(): Promise<AudioBuffer | null> {
     const rec = this.recorder;
+    this.recorder = null;
     if (!rec) return null;
     const blob = await new Promise<Blob>((resolve) => {
       rec.onstop = () => resolve(new Blob(this.recordChunks, { type: rec.mimeType || 'audio/webm' }));
       rec.stop();
     });
-    this.recorder = null;
     this.recordChunks = [];
-    this.cleanupMic();
     if (blob.size < 1000) return null;
     try {
       return await this.decodeFile(blob);
@@ -774,7 +1144,40 @@ export class AudioEngine {
     }
   }
 
+  private assembleTake(): AudioBuffer | null {
+    const ctx = this.ctx;
+    const channels = Math.max(1, this.recChannels);
+    if (!ctx || !this.recFrames) return null;
+    const buffer = new AudioBuffer({ numberOfChannels: channels, length: this.recFrames, sampleRate: ctx.sampleRate });
+    const out: Float32Array[] = [];
+    for (let c = 0; c < channels; c++) out.push(buffer.getChannelData(c));
+    let offset = 0;
+    for (const block of this.recBlocks) {
+      const frames = block[0]?.length ?? 0;
+      for (let c = 0; c < channels; c++) {
+        const src = block[Math.min(c, block.length - 1)];
+        if (!src) continue;
+        out[c].set(src.subarray(0, frames), offset);
+      }
+      offset += frames;
+    }
+    return buffer;
+  }
+
   cancelRecording(): void {
+    this.isRecording = false;
+    if (this.recTap) {
+      try {
+        this.mic?.tail.disconnect(this.recTap);
+      } catch {
+        /* noop */
+      }
+      this.recTap = null;
+    }
+    this.recWorklet = false;
+    this.recBlocks = [];
+    this.recFrames = 0;
+    this.recChannels = 0;
     try {
       this.recorder?.stop();
     } catch {
@@ -782,23 +1185,6 @@ export class AudioEngine {
     }
     this.recorder = null;
     this.recordChunks = [];
-    this.cleanupMic();
-  }
-
-  private cleanupMic(): void {
-    if (this.stream) {
-      this.stream.getTracks().forEach((t) => t.stop());
-      this.stream = null;
-    }
-    if (this.monitorGain) {
-      try {
-        this.monitorGain.disconnect();
-      } catch {
-        /* noop */
-      }
-      this.monitorGain = null;
-    }
-    this.inputAnalyser = null;
   }
 
   /* -------------------------------------------------------------- preview */
@@ -884,6 +1270,7 @@ export class AudioEngine {
     this.stopSources();
     this.stopPreview();
     this.cancelRecording();
+    this.closeMic();
     this.ctx?.close();
     this.ctx = null;
   }
