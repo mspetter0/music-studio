@@ -146,17 +146,20 @@ export function Toggle({
   onChange,
   label,
   small = false,
+  testId,
 }: {
   on: boolean;
   onChange: (v: boolean) => void;
   label?: string;
   small?: boolean;
+  testId?: string;
 }) {
   return (
     <button
       className={`toggle ${on ? 'on' : ''} ${small ? 'sm' : ''} ${label ? 'labeled' : ''}`}
       onClick={() => onChange(!on)}
       type="button"
+      data-test={testId}
     >
       <span className="toggle-dot" />
       {label && <span className="toggle-label">{label}</span>}

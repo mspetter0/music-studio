@@ -165,11 +165,96 @@ export function SourcesPanel() {
         </div>
       </section>
 
-      <section className="panel">
-        <SectionTitle title="마이크 녹음" en="RECORD" />
+      <section className="panel mic-panel" data-test="mic-panel">
+        <SectionTitle
+          title="마이크 녹음"
+          en="RECORD"
+          right={
+            <span className="count-chip">
+              {state.micInfo ? `${(state.micInfo.sampleRate / 1000).toFixed(1)}k` : 'MIC'}
+            </span>
+          }
+        />
+        <div className="mic-device-row">
+          <select
+            className="mic-select"
+            data-test="mic-device"
+            value={state.micDeviceId}
+            onChange={(e) => void actions.setMicDevice(e.target.value)}
+            title="녹음할 마이크 (외부 마이크·오디오 인터페이스)"
+          >
+            <option value="">시스템 기본 마이크</option>
+            {state.micDevices.map((d) => (
+              <option key={d.deviceId} value={d.deviceId}>
+                {d.label}
+              </option>
+            ))}
+          </select>
+          <button
+            className="mini-btn xs"
+            type="button"
+            data-test="mic-device-refresh"
+            title="마이크 목록 새로고침"
+            onClick={() => void actions.refreshMicDevices()}
+          >
+            ↻
+          </button>
+        </div>
+
+        <div className="mic-mode-row">
+          <Toggle
+            on={state.studioMic}
+            onChange={(v: boolean) => void actions.setStudioMic(v)}
+            small
+            testId="mic-mode-toggle"
+          />
+          <div className="mic-mode-text">
+            <b>스튜디오 마이크 모드</b>
+            <em>원음 그대로 — 에코 제거 · 노이즈 감쇄 · 자동 볼륨 모두 끔</em>
+          </div>
+        </div>
+
+        <div className="slider-row">
+          <span className="slider-label">입력 게인</span>
+          <input
+            type="range"
+            min={0.2}
+            max={2}
+            step={0.05}
+            value={state.inputGain}
+            data-test="input-gain"
+            onChange={(e) => actions.setInputGain(Number(e.target.value))}
+          />
+          <span className="slider-value">{state.inputGain.toFixed(2)}×</span>
+        </div>
+
+        <div className="mic-meter-row">
+          <InputMeter active={state.isRecording || state.meterOn || state.monitor} />
+        </div>
+        <div className="row-2">
+          <button
+            className={`mini-btn ${state.meterOn ? 'on' : ''}`}
+            type="button"
+            data-test="mic-level-check"
+            onClick={() => void actions.openMicForLevel(!state.meterOn)}
+          >
+            {state.meterOn ? '레벨 확인 끄기' : '레벨 확인'}
+          </button>
+          <button
+            className="mini-btn"
+            type="button"
+            data-test="mic-auto-gain"
+            title="지금 들어오는 소리에 맞춰 게인을 −6dBFS 근처로 맞춥니다"
+            onClick={() => void actions.autoInputGain()}
+          >
+            자동 게인
+          </button>
+        </div>
+
         <div className="rec-row">
           <button
             className={`rec-btn ${state.isRecording ? 'on' : ''}`}
+            data-test="rec-toggle"
             onClick={() => void actions.toggleRecord()}
             type="button"
           >
@@ -178,7 +263,6 @@ export function SourcesPanel() {
           </button>
           <div className="rec-status">
             <span className={`status-chip ${state.isRecording ? 'live' : ''}`}>{state.isRecording ? 'REC' : '대기'}</span>
-            <InputMeter active={state.isRecording || state.monitor} />
           </div>
         </div>
         <div className="row-2">
@@ -186,11 +270,26 @@ export function SourcesPanel() {
             <input
               type="checkbox"
               checked={state.monitor}
+              data-test="monitor-toggle"
               onChange={(e) => actions.setMonitor(e.target.checked)}
             />
             모니터링 (헤드폰 권장)
           </label>
         </div>
+        {state.monitor && (
+          <p className="hint-text warn-line">
+            스피커로 모니터링하면 소리가 마이크로 다시 들어가 하울링이 생깁니다. 헤드폰을 쓰세요.
+          </p>
+        )}
+        <p className="hint-text mic-info-line" data-test="mic-info">
+          {state.micInfo
+            ? `${state.micInfo.label || '마이크'} · EC ${onOff(state.micInfo.echoCancellation)} · NS ${onOff(
+                state.micInfo.noiseSuppression,
+              )} · AGC ${onOff(state.micInfo.autoGainControl)} · ${(state.micInfo.sampleRate / 1000).toFixed(1)}kHz · ${
+                state.micInfo.channels
+              }ch`
+            : '마이크를 열면 브라우저가 실제로 적용한 설정을 보여 줍니다.'}
+        </p>
         <button className="mini-btn wide" onClick={() => actions.recordVirtualTake()} type="button">
           가상 마이크로 테이크 만들기 (음정 드리프트 포함)
         </button>
@@ -282,23 +381,65 @@ export function SourcesPanel() {
   );
 }
 
+/** 입력 피크 미터 + CLIP 표시. 리미터 앞단을 재므로 "얼마나 뜨거운지"가 그대로 보인다. */
 function InputMeter({ active }: { active: boolean }) {
-  const [level, setLevel] = useState(0);
+  const [db, setDb] = useState(-120);
+  const [peakDb, setPeakDb] = useState(-120);
+  const [clip, setClip] = useState(false);
   useEffect(() => {
     if (!active) {
-      setLevel(0);
+      setDb(-120);
+      setPeakDb(-120);
+      setClip(false);
       return;
     }
     let alive = true;
     const id = window.setInterval(() => {
-      if (alive) setLevel(engine.getInputLevel());
-    }, 90);
+      if (!alive) return;
+      const read = engine.getInputPeak();
+      setDb(read.db);
+      setPeakDb((prev) => Math.max(read.peak > 0 ? 20 * Math.log10(read.peak) : -120, prev - 1.2));
+      setClip(read.clipped); // 리미터 앞단이 ±1.0을 넘었는지(엔진이 래치, 누르면 해제)
+    }, 80);
     return () => {
       alive = false;
       window.clearInterval(id);
     };
   }, [active]);
-  return <Meter value={level} height={7} color="#f472b6" />;
+  const norm = (v: number) => Math.max(0, Math.min(1, (v + 60) / 60));
+  return (
+    <div className="mic-meter-wrap">
+      <Meter value={norm(db)} peak={norm(peakDb)} height={9} color="#f472b6" warnAt={0.78} />
+      <div className="mic-meter-foot">
+        <span className={`mic-db ${db > -3 ? 'hot' : ''}`} data-test="input-peak-db">
+          {db <= -119 ? '—' : `${db.toFixed(1)} dB`}
+        </span>
+        <button
+          type="button"
+          className={`clip-badge ${clip ? 'on' : ''}`}
+          data-test="clip-badge"
+          title={clip ? '입력이 0dBFS를 넘었습니다 — 게인을 낮추세요 (누르면 초기화)' : '클리핑 없음'}
+          onClick={() => {
+            engine.resetInputClip();
+            setClip(false);
+            setPeakDb(-120);
+          }}
+        >
+          {clip ? 'CLIP' : 'OK'}
+        </button>
+      </div>
+      {clip && (
+        <p className="hint-text warn-line">
+          입력이 0dBFS를 넘었습니다 — 게인을 낮추거나 [자동 게인]을 누르면 테이크가 깨지지 않습니다.
+        </p>
+      )}
+    </div>
+  );
+}
+
+function onOff(v: boolean | null): string {
+  if (v === null) return '?';
+  return v ? 'ON' : 'OFF';
 }
 
 function VirtualInstrument() {
