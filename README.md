@@ -259,3 +259,25 @@ GITHUB_PAGES=1 npm run build     # base '/music-studio/' 로 빌드 (AudioWorkle
 ```
 
 `GITHUB_PAGES` 없이 빌드하면 `base: './'`이라 `dist/`를 어디서 열어도 동작합니다(로컬 Playwright 검증용).
+
+## 미러원 기능 고도화 (v2 — 보컬 녹음·편집·AI 어시스턴트·믹싱·마스터링)
+
+미러원(Mirrorwon)의 보컬 스튜디오 기능을 같은 목적·용어로 **실제 WebAudio/DSP**로 옮겼습니다. 모든 처리는
+`src/audio/dsp.ts`(순수 `Pcm` 함수)에 구현되어 실시간 재생과 오프라인 WAV 렌더에 똑같이 반영됩니다.
+
+| 기능 | 내용 | 주요 위치 |
+| --- | --- | --- |
+| MR 자동 분석 | 업로드/샘플 MR에서 **BPM**(스펙트럴 플럭스 온셋 + 오토코릴레이션) · **Key/Scale**(크로마 + Krumhansl, 첫 화음으로 관계조 판별) 자동 검출 → BPM·박자선·보컬 튠 키에 적용 | `dsp.detectBpmPcm/detectKeyScalePcm`, `SourcesPanel` MrAnalysisCard |
+| 박자선·메트로놈 | 2·3번 타임라인 박자선(1/4·1/8·1/16), **느린 곡 2× 박자선**, 메트로놈 연동 | `TrackEditor` grid-controls, `store.toggleGrid/setGridDivision/toggleGridDouble` |
+| 실수 감지 HUD | 녹음·입력 모니터링 중 **파형 깨짐(클리핑)**·**너무 작은 입력 레벨** 실시간 경고, 편집 중 클립 클리핑·저레벨·**겹친 오디오 이벤트** 배지 | `MistakeHud`, `dsp.detectClippingPcm/findOverlaps`, `store.selectMistakes` |
+| 프로젝트 허브 | 작업을 닫아도 앱을 끄지 않고 프로젝트 목록·새 작업 전환(같은 세션은 오디오까지 복원, 새로고침 후엔 메타데이터만 유지) | `ProjectHub`, `store.openHub/newProject/openProject/renameProject/deleteProject` |
+| 보컬 튠 고도화 | **자연스러움(몸통 튠)** — 어택·테일은 보존하고 몸통만 스케일 중앙 정렬, 음정선 **직접 그리기**, 선택 구간 되돌리기·undo, **포먼트·트랜스포즈·파인튠** | `tune.bodyTuneNote/bodyRange`, `TuneEditor`, `dsp.formantShiftPcm` |
+| 박자 편집·화음 정렬 | **AI 박자 정렬**(Transient만 그리드에 스냅, 꼬리 유지, 되돌리기), 수동 **타이밍 선** 추가/삭제/되돌리기, 화음을 그리드 대신 **메인 보컬 파형**에 정렬 | `dsp.detectTransientsPcm/timeWarpToGridPcm`, `store.alignTiming/undoTimingAlign/*TimingMark/alignHarmonyToMain` |
+| 인공 화음·스테레오 더블러 | 메인 보컬을 스케일 기반 3도/5도/옥타브 위·아래 화음 트랙으로 생성(피치 시프트 + 포먼트 보정), 1개 화음을 좌우로 넓히는 **스테레오 더블러**(Haas 지연) | `dsp.generateHarmonyPcm/stereoDoublePcm`, `store.generateHarmony/applyStereoDoubler` |
+| AI 어시스턴트·투명 체인 | 트랙 역할(메인·백킹·화음·랩)과 스타일 → **실행 전 미리보기(바뀌는 값·이유)** → 확인 후 일괄 적용 → 체인 작업 내역에서 단계별 ON/OFF·수치 수정. 이미 압축된 녹음은 컴프를 약하게 | `assistant.ts`, `AssistantPanel`, `store.buildAssistantDraft/applyAssistantDraft/toggleAssistantHistory/editAssistantHistoryValue` |
+| 플러그인 체인 | **8밴드 다이내믹 EQ**(공진 자동 검출), **컴프 OPTO/FET**, **디에서**, **보컬 라이딩**(구간별 자동 볼륨 곡선), 백킹 **그룹 체인**, **커스텀 슬롯**(사용자 IR + 톤) | `dsp.dynamicEqPcm/autoEq8FromPcm/compressPcm/deEssPcm/vocalRidePcm`, `MixPanel`, `pitch-shifter.js` worklets |
+| 마스터링·라우드니스 | 프리마스터 체인(EQ→컴프→**소프트 클리퍼**→룩어헤드 리미터→**스테레오 이미저**), 목표 음압 **−20 ~ −4 LUFS 슬라이더**, 레퍼런스 톤·스테레오 폭 매칭, 스테레오 아웃 **True Peak·단기/통합 LUFS·스테레오 폭** 미터 | `dsp.softClipPcm/measureTruePeakPcm/measureLufsPcm`, `MasterPanel`, `genre.analyzeReference/matchReference` |
+
+단위 테스트: `./test/run_unit.sh` (esbuild 번들 → node, 28개: BPM/Key, 몸통 튠, 화음, 타이밍 정렬, 다이내믹 EQ, OPTO/FET, 디에서, 라이딩, LUFS 타깃·True Peak, 리미터 THD+N, 어시스턴트 제안/적용).
+
+E2E: `python3 test/e2e_mirror.py` — 데스크톱(1440×900)·모바일(390×844)에서 MR 분석 → 어시스턴트 미리보기/적용 → 화음·더블러 → 튠·타이밍 → 8밴드 EQ·라이딩·IR → 마스터링(−9/−12 LUFS)·WAV 저장 → 프로젝트 허브 왕복을 검증합니다(콘솔·페이지 에러 0, 결과 `test/last-mirror.json`).

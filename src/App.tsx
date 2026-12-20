@@ -10,6 +10,8 @@ import { ApiModal, HelpModal } from './components/ApiModal';
 import { CoverStudio } from './components/CoverStudio';
 import { MobileStudio } from './components/MobileStudio';
 import { TuneEditor } from './components/TuneEditor';
+import { ProjectHub } from './components/ProjectHub';
+import { MistakeHud } from './components/MistakeHud';
 
 function useMediaQuery(query: string): boolean {
   const [matches, setMatches] = useState(() => (typeof window !== 'undefined' ? window.matchMedia(query).matches : false));
@@ -56,7 +58,12 @@ export default function App() {
       const t = e.target as HTMLElement | null;
       const tag = t?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || t?.isContentEditable) return;
-      if (state.view !== 'studio' && e.code === 'Space') return;
+      if (e.key === 'Escape') {
+        actions.setHelpOpen(false);
+        actions.setApiOpen(false);
+        return;
+      }
+      if (state.view !== 'studio') return;
       if (e.code === 'Space') {
         e.preventDefault();
         actions.togglePlay();
@@ -67,9 +74,6 @@ export default function App() {
           e.preventDefault();
           actions.deleteClip();
         }
-      } else if (e.key === 'Escape') {
-        actions.setHelpOpen(false);
-        actions.setApiOpen(false);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -81,7 +85,9 @@ export default function App() {
   return (
     <div className={`app ${isMobile ? 'is-mobile' : ''}`}>
       <Header />
-      {isMobile ? (
+      {state.view === 'hub' ? (
+        <ProjectHub />
+      ) : isMobile ? (
         <MobileStudio />
       ) : state.view === 'cover' ? (
         <CoverStudio />
@@ -97,7 +103,7 @@ export default function App() {
             n={3}
             title="믹싱 · 마스터링"
             en="MIX · MASTER"
-            desc="EQ · 컴프 · 리버브 · AI 보정"
+            desc="EQ · 컴프 · 리버브 · AI 보조"
             action={
               <button
                 className="hdr-ai"
@@ -121,6 +127,7 @@ export default function App() {
       <ApiModal />
       <HelpModal />
       <TuneEditor />
+      {state.view === 'studio' && <MistakeHud />}
       {state.toast && <div className={`toast ${state.toast.kind}`}>{state.toast.text}</div>}
     </div>
   );

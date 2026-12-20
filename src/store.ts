@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react';
 import { engine } from './audio/engine';
 import {
   NOTE_NAMES,
+  analyzeMr,
   analyzePitch,
   buildCorrectionCurve,
   detectKey,
@@ -9,6 +10,37 @@ import {
   nearestInScale,
   spectrumStats,
 } from './audio/analysis';
+import {
+  HARMONY_INTERVALS,
+  audioBufferFromPcm,
+  autoEq8FromPcm,
+  clamp as dspClamp,
+  defaultEq8Bands,
+  detectClippingPcm,
+  detectTransientsPcm,
+  findOverlaps,
+  generateHarmonyPcm,
+  measureStereoStats,
+  pcmFromAudioBuffer,
+  rmsOfPcm,
+  stereoDoublePcm,
+  timeWarpToGridPcm,
+  vocalRidePcm,
+  type Pcm,
+} from './audio/dsp';
+import {
+  applyGroupStep,
+  applyMasterStep,
+  applyTrackStep,
+  buildAssistantProposal,
+  defaultAssistantState,
+  historyFromStep,
+  ROLE_LABELS,
+} from './audio/assistant';
+import {
+  bodyTuneNote,
+  keyPc,
+} from './audio/tune';
 import {
   renderBackingTrack,
   renderPattern,
@@ -41,13 +73,23 @@ import {
 } from './audio/externalApi';
 import type {
   AIResult,
+  AssistantHistoryEntry,
+  AssistantState,
+  AssistantStyle,
   Clip,
+  ClipDiagnostic,
   CoverItem,
   CoverSettings,
   CoverTweaks,
+  DeEsserSettings,
+  Eq8Band,
   ExportItem,
   GenreKey,
+  GridDivision,
   GridValue,
+  GroupFx,
+  HarmonyInterval,
+  HarmonyResultInfo,
   KeyGuess,
   GenreResult,
   GenreSource,
@@ -57,6 +99,7 @@ import type {
   LyricsState,
   MixTab,
   MasterSettings,
+  MrAnalysis,
   MrKeyword,
   MrRecentPick,
   MrResult,
@@ -64,12 +107,17 @@ import type {
   MrSource,
   PatternState,
   PitchSettings,
+  PitchDrawPoint,
+  ProjectMeta,
   RefStats,
+  RiderSettings,
   ScaleName,
   StudioState,
+  TimingAlignInfo,
   Track,
   TrackFx,
   TrackKind,
+  TrackRole,
   TuneEditorState,
   TuneNote,
   VocalRemoveState,
@@ -102,27 +150,51 @@ const INST_NAMES: Record<InstrumentKind, string> = {
 };
 
 function newFx(kind: TrackKind): TrackFx {
+  const base: TrackFx = {
+    highpass: 28,
+    gate: { on: false, threshold: -60 },
+    eq: { low: 0, mid: 0, high: 0 },
+    eq8: { on: false, bands: defaultEq8Bands() },
+    comp: { on: false, threshold: -18, ratio: 2, makeup: 0, type: 'opto' },
+    deEsser: { on: false, freq: 6000, threshold: -30, amount: 4 },
+    rider: { on: false, targetDb: -18, strength: 0.6, curve: [], rangeDb: 8 },
+    reverb: 0,
+    delay: 0,
+    custom: { on: false, name: '', irBufferId: null, tone: { low: 0, mid: 0, high: 0 }, mix: 0.5 },
+  };
   if (kind === 'vocal') {
     return {
+      ...base,
       highpass: 90,
       gate: { on: true, threshold: -50 },
       eq: { low: -1, mid: 1, high: 1.5 },
-      comp: { on: true, threshold: -24, ratio: 3, makeup: 4 },
+      comp: { on: true, threshold: -24, ratio: 3, makeup: 4, type: 'opto' },
       reverb: 0.16,
       delay: 0.08,
     };
   }
+  return base;
+}
+
+/** Fill in FX fields that older/edit-created track objects might miss. */
+function normalizeFx(fx: TrackFx): TrackFx {
   return {
-    highpass: 28,
-    gate: { on: false, threshold: -60 },
-    eq: { low: 0, mid: 0, high: 0 },
-    comp: { on: false, threshold: -18, ratio: 2, makeup: 0 },
-    reverb: 0,
-    delay: 0,
+    ...fx,
+    eq8: fx.eq8 ?? { on: false, bands: defaultEq8Bands() },
+    deEsser: fx.deEsser ?? { on: false, freq: 6000, threshold: -30, amount: 4 },
+    rider: fx.rider ?? { on: false, targetDb: -18, strength: 0.6, curve: [], rangeDb: 8 },
+    custom: fx.custom ?? { on: false, name: '', irBufferId: null, tone: { low: 0, mid: 0, high: 0 }, mix: 0.5 },
   };
 }
 
+let vocalTrackCounter = 0;
+
 function newTrack(kind: TrackKind, name: string, index: number): Track {
+  let role: TrackRole | undefined;
+  if (kind === 'vocal') {
+    role = vocalTrackCounter === 0 ? 'main' : 'backing';
+    vocalTrackCounter += 1;
+  }
   return {
     id: uid('trk'),
     name,
@@ -134,6 +206,7 @@ function newTrack(kind: TrackKind, name: string, index: number): Track {
     mute: false,
     solo: false,
     fx: newFx(kind),
+    role,
   };
 }
 
@@ -145,12 +218,85 @@ const initialMaster: MasterSettings = {
   targetLufs: -14,
   gainDb: 0,
   pitch: { on: false, key: 'A', scale: 'minor', strength: 60 },
+  softClip: { on: false, driveDb: 3 },
+  imager: { on: false, width: 1, bassMonoHz: 110 },
   bypass: false,
+};
+
+const defaultGroupFx: GroupFx = {
+  on: false,
+  eq: { low: 0, mid: 0, high: 0 },
+  comp: { on: true, threshold: -20, ratio: 2.2, makeup: 2, type: 'opto' },
+  gainDb: 0,
 };
 
 const LYRICS_KEY = 'studio4.lyrics.v1';
 const MR_HISTORY_KEY = 'studio4.mr.history.v1';
 const MR_BLOCKED_KEY = 'studio4.mr.blocked.v1';
+const PROJECTS_KEY = 'studio4.projects.v1';
+
+/** In-memory snapshots so close → hub → reopen restores the full session (buffers too). */
+const projectSnapshots = new Map<string, StudioState>();
+
+function loadProjectMetas(): ProjectMeta[] {
+  try {
+    const raw = localStorage.getItem(PROJECTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as ProjectMeta[]).filter((m) => m && typeof m.id === 'string' && typeof m.name === 'string').slice(0, 12);
+  } catch {
+    return [];
+  }
+}
+
+function saveProjectMetas(metas: ProjectMeta[]) {
+  try {
+    localStorage.setItem(PROJECTS_KEY, JSON.stringify(metas.slice(0, 12)));
+  } catch {
+    /* storage full or blocked — the session still works */
+  }
+}
+
+function projectMetaOf(state: StudioState, prev?: ProjectMeta): ProjectMeta {
+  const clips = state.tracks.reduce((n, t) => n + t.clips.length, 0);
+  const now = Date.now();
+  return {
+    id: state.currentProjectId,
+    name: state.currentProjectName,
+    createdAt: prev?.createdAt ?? now,
+    updatedAt: now,
+    tracks: state.tracks.filter((t) => t.clips.length > 0).length || state.tracks.length,
+    clips,
+    bpm: state.bpm,
+    key: state.master.pitch.key,
+    scale: state.master.pitch.scale,
+  };
+}
+
+function upsertMeta(list: ProjectMeta[], meta: ProjectMeta): ProjectMeta[] {
+  const rest = list.filter((m) => m.id !== meta.id);
+  return [meta, ...rest].slice(0, 12);
+}
+
+/** Effective grid / metronome tempo (2× grid doubles the beat for slow songs). */
+export function effectiveBpm(state: StudioState): number {
+  return state.grid.double ? state.bpm * 2 : state.bpm;
+}
+
+function gridStepSeconds(state: StudioState): number {
+  const beat = 60 / effectiveBpm(state);
+  switch (state.manual.grid) {
+    case '1/4':
+      return beat;
+    case '1/8':
+      return beat / 2;
+    case '1/16':
+      return beat / 4;
+    default:
+      return 0;
+  }
+}
 
 /** Video ids whose owner refused playback outside YouTube — badged in later searches. */
 function loadBlockedIds(): string[] {
@@ -268,14 +414,24 @@ function defaultCover(lyric: string): CoverSettings {
 }
 
 function initialState(): StudioState {
+  vocalTrackCounter = 0;
   const lyrics = loadLyrics();
   const mrHistory = loadMrHistory();
+  const now = Date.now();
+  const currentProjectId = uid('proj');
+  const known = loadProjectMetas();
+  const currentProjectName = `프로젝트 ${known.length + 1}`;
+  const projects = [
+    { id: currentProjectId, name: currentProjectName, createdAt: now, updatedAt: now, tracks: 2, clips: 0, bpm: 100, key: 'A', scale: 'minor' as ScaleName },
+    ...known,
+  ].slice(0, 12);
+  saveProjectMetas(projects);
   return {
     bpm: 100,
     beatsPerBar: 4,
     length: 24,
     tracks: [newTrack('mr', 'MR / 반주', 0), newTrack('vocal', '보컬 1', 1)],
-    master: initialMaster,
+    master: { ...initialMaster, softClip: { ...initialMaster.softClip }, imager: { ...initialMaster.imager }, eq: { ...initialMaster.eq }, comp: { ...initialMaster.comp }, pitch: { ...initialMaster.pitch } },
     metronome: false,
     metronomeVolume: 0.45,
     mixBalance: 0,
@@ -360,6 +516,25 @@ function initialState(): StudioState {
       previewing: null,
       addedClipId: null,
     },
+    mrAnalysis: {
+      status: 'idle',
+      clipId: null,
+      name: '',
+      bpm: null,
+      bpmConfidence: 0,
+      key: null,
+      scale: null,
+      keyConfidence: 0,
+      at: null,
+    },
+    grid: { on: true, division: '1/4', double: false },
+    diagnostics: {},
+    assistant: defaultAssistantState(),
+    groupFx: { on: false, eq: { low: 0, mid: 0, high: 0 }, comp: { on: true, threshold: -20, ratio: 2.2, makeup: 2, type: 'opto' }, gainDb: 0 },
+    harmony: null,
+    projects,
+    currentProjectId,
+    currentProjectName,
   };
 }
 
@@ -408,6 +583,13 @@ class StudioStore {
 
   private commit(patch: Partial<StudioState>, structural = false) {
     this.state = { ...this.state, ...patch };
+    if (this.state.view !== 'hub') {
+      const prev = this.state.projects.find((p) => p.id === this.state.currentProjectId);
+      const meta = projectMetaOf(this.state, prev);
+      const projects = upsertMeta(this.state.projects, meta);
+      this.state = { ...this.state, projects };
+      saveProjectMetas(projects);
+    }
     this.emit();
     if (this.state.isPlaying) {
       if (structural) this.restart();
@@ -455,7 +637,7 @@ class StudioStore {
       let from = this.state.playhead;
       if (from >= this.state.length - 0.05) from = 0;
       await engine.play(this.state, from);
-      if (this.state.metronome) engine.startMetronome(this.state.bpm, this.state.metronomeVolume, this.state.beatsPerBar);
+      if (this.state.metronome) engine.startMetronome(effectiveBpm(this.state), this.state.metronomeVolume, this.state.beatsPerBar);
       this.commit({ isPlaying: true, playhead: from, engineReady: true });
     } catch (err) {
       this.toast(`재생을 시작할 수 없습니다: ${(err as Error).message}`, 'err');
@@ -492,7 +674,7 @@ class StudioStore {
         monitor: this.state.monitor,
       });
       this.recStartPos = this.state.playhead;
-      if (this.state.metronome) engine.startMetronome(this.state.bpm, this.state.metronomeVolume, this.state.beatsPerBar);
+      if (this.state.metronome) engine.startMetronome(effectiveBpm(this.state), this.state.metronomeVolume, this.state.beatsPerBar);
       this.commit({ isRecording: true, micInfo: status, micDevices: this.state.micDevices });
       this.toast('녹음을 시작했습니다. 마이크 권한을 확인해 주세요.', 'info');
     } catch (err) {
@@ -617,7 +799,7 @@ class StudioStore {
     const v = clamp(Math.round(bpm), 40, 220);
     if (this.state.isPlaying) this.restartAfter({ bpm: v });
     else this.commit({ bpm: v });
-    engine.setMetronomeBpm(v);
+    engine.setMetronomeBpm(effectiveBpm(this.state));
   }
 
   private restartAfter(patch: Partial<StudioState>) {
@@ -628,7 +810,7 @@ class StudioStore {
     const next = !this.state.metronome;
     this.commit({ metronome: next });
     if (next && (this.state.isPlaying || this.state.isRecording)) {
-      engine.startMetronome(this.state.bpm, this.state.metronomeVolume, this.state.beatsPerBar);
+      engine.startMetronome(effectiveBpm(this.state), this.state.metronomeVolume, this.state.beatsPerBar);
     } else if (!next) {
       engine.stopMetronome();
     }
@@ -637,7 +819,7 @@ class StudioStore {
   setMetronomeVolume(v: number) {
     this.commit({ metronomeVolume: clamp(v, 0, 1) });
     if (this.state.isPlaying || this.state.isRecording) {
-      engine.startMetronome(this.state.bpm, this.state.metronomeVolume, this.state.beatsPerBar);
+      engine.startMetronome(effectiveBpm(this.state), this.state.metronomeVolume, this.state.beatsPerBar);
     }
   }
 
@@ -647,18 +829,32 @@ class StudioStore {
     kind: TrackKind,
     name: string,
     at: number,
-    opts: { assetKind?: 'mr' | 'test' | 'upload' | null; virtual?: boolean; fileName?: string; bufferId?: string } = {},
-  ) {
+    opts: {
+      assetKind?: 'mr' | 'test' | 'upload' | null;
+      virtual?: boolean;
+      fileName?: string;
+      bufferId?: string;
+      /** create a dedicated new vocal track (harmony / dub) instead of adding a layer to the first one */
+      newTrack?: boolean;
+      role?: TrackRole;
+      trackName?: string;
+      clipExtra?: Partial<Clip>;
+      /** run MR (BPM/Key/Scale) analysis right after the clip lands */
+      autoAnalyze?: boolean;
+    } = {},
+  ): { clipId: string; trackId: string; bufferId: string } {
     // already-registered buffers (e.g. a separation result) keep their id so the caller can match it
     const bufferId = opts.bufferId ?? engine.addBuffer(buffer);
     const state = this.state;
     const tracks = state.tracks.map((t) => ({ ...t, clips: [...t.clips] }));
-    let track = tracks.find((t) => t.kind === kind && (kind !== 'inst' || t.name === name));
+    let track = opts.newTrack || kind === 'inst'
+      ? undefined
+      : tracks.find((t) => t.kind === kind);
     if (!track) {
-      let base = name;
-      if (kind === 'vocal') base = '보컬 1';
-      if (kind === 'inst') base = name;
+      let base = opts.trackName ?? name;
+      if (kind === 'vocal' && !opts.trackName) base = `보컬 ${tracks.filter((t) => t.kind === 'vocal').length + 1}`;
       track = newTrack(kind, base, tracks.length);
+      if (kind === 'vocal' && opts.role) track.role = opts.role;
       tracks.push(track);
     }
     if (kind === 'vocal') {
@@ -682,6 +878,7 @@ class StudioStore {
       speed: 1,
       nudgeMs: 0,
       pitchSegments: [],
+      ...(opts.clipExtra ?? {}),
     };
     track.clips.push(clip);
     const end = start + buffer.duration;
@@ -701,12 +898,14 @@ class StudioStore {
           },
         ]
       : state.assets;
+    const diagnostics = { ...this.state.diagnostics, [bufferId]: diagnosticOfPcm(pcmFromAudioBuffer(buffer)) };
     const wasPlaying = state.isPlaying;
     this.commit(
       {
         tracks,
         length,
         assets,
+        diagnostics,
         selectedTrackId: track.id,
         selectedClipId: clip.id,
         playhead: start,
@@ -714,6 +913,96 @@ class StudioStore {
       true,
     );
     if (wasPlaying) this.restart();
+    const needAnalyze = opts.autoAnalyze ?? (kind === 'mr' && (opts.assetKind === 'mr' || opts.assetKind === 'upload'));
+    if (needAnalyze) void this.runMrAnalysis(clip.id);
+    return { clipId: clip.id, trackId: track.id, bufferId };
+  }
+
+  /* --------------------------------------------------- MR auto analysis */
+
+  /** Analyzes an MR clip: BPM (autocorrelation onset tempo) + Key/Scale (chroma profile). */
+  async runMrAnalysis(clipId?: string | null) {
+    const state = this.state;
+    let found: { track: Track; clip: Clip } | null = null;
+    if (clipId) found = findClipIn(state, clipId);
+    if (!found) {
+      const mr = state.tracks.find((t) => t.kind === 'mr' && t.clips.length);
+      if (mr && mr.clips.length) {
+        const clip = mr.clips[mr.clips.length - 1];
+        found = { track: mr, clip };
+      }
+    }
+    if (!found) {
+      this.toast('분석할 MR이 없습니다. MR을 먼저 업로드하거나 샘플 MR을 만들어 주세요.', 'err');
+      return;
+    }
+    const buffer = engine.getBuffer(found.clip.bufferId);
+    if (!buffer) {
+      this.toast('MR 원본 오디오를 찾을 수 없습니다.', 'err');
+      return;
+    }
+    const clipName = found.clip.name;
+    this.commit({
+      mrAnalysis: {
+        status: 'analyzing',
+        clipId: found.clip.id,
+        name: clipName,
+        bpm: null,
+        bpmConfidence: 0,
+        key: null,
+        scale: null,
+        keyConfidence: 0,
+        at: null,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    try {
+      const res = analyzeMr(buffer);
+      const bpm = clamp(Math.round(res.bpm), 40, 220);
+      const analysis: MrAnalysis = {
+        status: 'done',
+        clipId: found.clip.id,
+        name: clipName,
+        bpm: Math.round(res.bpm * 10) / 10,
+        bpmConfidence: res.bpmConfidence,
+        key: res.key,
+        scale: res.scale,
+        keyConfidence: res.keyConfidence,
+        at: Date.now(),
+      };
+      const master: MasterSettings = {
+        ...this.state.master,
+        pitch: { ...this.state.master.pitch, key: res.key, scale: res.scale },
+      };
+      // the project tempo follows the MR; a live playback restarts on the new grid
+      this.commit({ mrAnalysis: analysis, bpm, master }, true);
+      this.toast(
+        `MR 자동 분석 · ${res.bpm.toFixed(1)} BPM · ${res.key} ${res.scale === 'minor' ? '단조' : '장조'} · MR ${buffer.duration.toFixed(1)}초`,
+        'ok',
+      );
+    } catch (err) {
+      this.commit({ mrAnalysis: { ...this.state.mrAnalysis, status: 'error' } });
+      this.toast(`MR 분석 실패: ${(err as Error).message}`, 'err');
+    }
+  }
+
+  /** Grid / beat-line controls (timeline grid + 2× slow-song grid + metronome link). */
+  toggleGrid() {
+    this.commit({ grid: { ...this.state.grid, on: !this.state.grid.on } });
+  }
+
+  setGridDivision(division: GridDivision) {
+    this.commit({ grid: { ...this.state.grid, division, on: true } });
+  }
+
+  toggleGridDouble() {
+    const grid = { ...this.state.grid, double: !this.state.grid.double };
+    this.commit({ grid }, true);
+    engine.setMetronomeBpm(effectiveBpm(this.state));
+    if ((this.state.isPlaying || this.state.isRecording) && this.state.metronome) {
+      engine.startMetronome(effectiveBpm(this.state), this.state.metronomeVolume, this.state.beatsPerBar);
+    }
+    this.toast(grid.double ? `2× 박자선 ON · 그리드·메트로놈 ${effectiveBpm(this.state)} BPM` : `2× 박자선 OFF · ${this.state.bpm} BPM`, 'info');
   }
 
   addAssetToTimeline(bufferId: string, kind: TrackKind, name: string) {
@@ -1259,18 +1548,114 @@ class StudioStore {
   setTrackFx(id: string, patch: Partial<TrackFx>) {
     const tracks = this.state.tracks.map((t) => {
       if (t.id !== id) return t;
-      return {
-        ...t,
-        fx: {
-          ...t.fx,
-          ...patch,
-          eq: { ...t.fx.eq, ...(patch.eq ?? {}) },
-          comp: { ...t.fx.comp, ...(patch.comp ?? {}) },
-          gate: { ...t.fx.gate, ...(patch.gate ?? {}) },
-        },
+      const fx = normalizeFx(t.fx);
+      const merged: TrackFx = {
+        ...fx,
+        ...patch,
+        eq: { ...fx.eq, ...(patch.eq ?? {}) },
+        eq8: patch.eq8 ? { ...fx.eq8, ...patch.eq8, bands: patch.eq8.bands ?? fx.eq8.bands } : fx.eq8,
+        comp: { ...fx.comp, ...(patch.comp ?? {}) },
+        gate: { ...fx.gate, ...(patch.gate ?? {}) },
+        deEsser: patch.deEsser ? { ...fx.deEsser, ...patch.deEsser } : fx.deEsser,
+        rider: patch.rider ? { ...fx.rider, ...patch.rider, curve: patch.rider.curve ?? fx.rider.curve } : fx.rider,
+        custom: patch.custom
+          ? { ...fx.custom, ...patch.custom, tone: { ...fx.custom.tone, ...(patch.custom.tone ?? {}) } }
+          : fx.custom,
       };
+      return { ...t, fx: merged };
     });
-    this.commit({ tracks });
+    const rebuild = patch.eq8 !== undefined || patch.deEsser !== undefined || patch.rider !== undefined || patch.custom !== undefined || (patch.comp !== undefined && patch.comp.type !== undefined);
+    this.commit({ tracks }, rebuild);
+  }
+
+  /** @deprecated use setTrackFx — kept for callers that pass a partial deeply */
+  private patchFx(id: string, mutate: (fx: TrackFx) => TrackFx, rebuild = true) {
+    const tracks = this.state.tracks.map((t) => (t.id === id ? { ...t, fx: mutate(normalizeFx(t.fx)) } : t));
+    this.commit({ tracks }, rebuild);
+  }
+
+  /** Vocal riding: computes the 10 ms gain curve from the track's take and stores it in the chain. */
+  applyRider(trackId: string, opts: Partial<Pick<RiderSettings, 'on' | 'strength' | 'targetDb' | 'rangeDb'>>) {
+    const track = this.state.tracks.find((t) => t.id === trackId);
+    if (!track) return;
+    const fx = normalizeFx(track.fx);
+    const next: RiderSettings = { ...fx.rider, ...opts };
+    if (next.on) {
+      const clip = track.clips[0];
+      const buf = clip ? engine.getBuffer(clip.bufferId) : undefined;
+      if (!buf) {
+        this.toast('보컬 라이딩을 적용할 오디오가 트랙에 없습니다.', 'err');
+        return;
+      }
+      const ride = vocalRidePcm(pcmFromAudioBuffer(buf), {
+        strength: next.strength,
+        targetDb: opts.targetDb,
+        maxRangeDb: next.rangeDb,
+      });
+      next.curve = Array.from(ride.curveDb, (v) => Math.round(v * 100) / 100);
+      if (opts.targetDb === undefined) next.targetDb = Math.round(ride.beforeRmsDb * 10) / 10;
+      this.patchFx(trackId, (f) => ({ ...f, rider: next }), true);
+      this.toast(
+        `보컬 라이딩 ON · 강도 ${Math.round(next.strength * 100)}% · 구간 편차 ${ride.beforeSpreadDb.toFixed(1)}→${ride.afterSpreadDb.toFixed(1)}dB`,
+        'ok',
+      );
+      return;
+    }
+    this.patchFx(trackId, (f) => ({ ...f, rider: next }), true);
+  }
+
+  /** Auto-detect the take's resonances and write the 8-band dynamic EQ settings. */
+  autoEq8(trackId: string, strength = 0.55) {
+    const track = this.state.tracks.find((t) => t.id === trackId);
+    if (!track) return;
+    const buf = track.clips[0] ? engine.getBuffer(track.clips[0].bufferId) : undefined;
+    if (!buf) {
+      this.toast('8밴드 다이내믹 EQ를 분석할 오디오가 트랙에 없습니다.', 'err');
+      return;
+    }
+    const bands: Eq8Band[] = autoEq8FromPcm(pcmFromAudioBuffer(buf), strength);
+    const cuts = bands.filter((b) => b.gainDb < -0.2);
+    this.patchFx(trackId, (f) => ({ ...f, eq8: { on: true, bands } }), true);
+    this.toast(
+      cuts.length
+        ? `8밴드 다이내믹 EQ · 공진 ${cuts.length}개 감쇠 (${cuts.map((b) => `${Math.round(b.freq)}Hz ${b.gainDb}dB`).join(' · ')})`
+        : '8밴드 다이내믹 EQ · 뚜렷한 공진은 없어 약한 다이내믹 제어만 걸었습니다',
+      'ok',
+    );
+  }
+
+  setDeEsser(trackId: string, patch: Partial<DeEsserSettings>) {
+    const track = this.state.tracks.find((t) => t.id === trackId);
+    if (!track) return;
+    const cur = normalizeFx(track.fx);
+    this.patchFx(trackId, (f) => ({ ...f, deEsser: { ...cur.deEsser, ...patch } }), true);
+  }
+
+  setCustomSlot(trackId: string, patch: Partial<TrackFx['custom']>) {
+    this.patchFx(trackId, (f) => ({ ...f, custom: { ...f.custom, ...patch, tone: { ...f.custom.tone, ...(patch.tone ?? {}) } } }), true);
+  }
+
+  /** Load a user impulse response (WAV/MP3) into the track's custom slot. */
+  async loadCustomIr(trackId: string, file: File) {
+    try {
+      const buffer = await engine.decodeFile(file);
+      const bufferId = engine.addBuffer(buffer);
+      this.setCustomSlot(trackId, { on: true, irBufferId: bufferId, name: file.name.replace(/\.[^.]+$/, '') });
+      this.toast(`커스텀 슬롯 · IR ‘${file.name}’ 불러왔습니다 (${buffer.duration.toFixed(1)}초)`, 'ok');
+    } catch (err) {
+      this.toast(`IR 파일을 불러오지 못했습니다: ${(err as Error).message}`, 'err');
+    }
+  }
+
+  setGroupFx(patch: Partial<GroupFx>) {
+    const g = this.state.groupFx;
+    const next: GroupFx = {
+      ...g,
+      ...patch,
+      eq: { ...g.eq, ...(patch.eq ?? {}) },
+      comp: { ...g.comp, ...(patch.comp ?? {}) },
+    };
+    this.commit({ groupFx: next }, true);
   }
 
   /* --------------------------------------------------------------- clips */
@@ -1427,9 +1812,16 @@ class StudioStore {
       eq: { ...this.state.master.eq, ...(patch.eq ?? {}) },
       comp: { ...this.state.master.comp, ...(patch.comp ?? {}) },
       pitch: { ...this.state.master.pitch, ...(patch.pitch ?? {}) },
+      softClip: { ...this.state.master.softClip, ...(patch.softClip ?? {}) },
+      imager: { ...this.state.master.imager, ...(patch.imager ?? {}) },
     };
     const structural = patch.pitch !== undefined;
     this.commit({ master }, structural);
+  }
+
+  /** Master target loudness slider (−20 ~ −4 LUFS). */
+  setTargetLufs(v: number) {
+    this.setMaster({ targetLufs: clamp(v, -20, -4) });
   }
 
   setPitch(patch: Partial<PitchSettings>) {
@@ -1652,6 +2044,11 @@ class StudioStore {
       gainDb: t.gainDb,
       bypass: false,
       pitch: { ...this.state.master.pitch, on: true, strength: t.pitchStrength },
+      softClip: { ...this.state.master.softClip, on: t.softClip ?? this.state.master.softClip.on },
+      imager:
+        t.imagerWidth !== undefined
+          ? { ...this.state.master.imager, on: true, width: t.imagerWidth }
+          : this.state.master.imager,
     };
     const tracks = this.state.tracks.map((track) => {
       if (track.kind === 'vocal') {
@@ -1730,6 +2127,8 @@ class StudioStore {
       targetLufs: -14,
       gainDb: 0,
       pitch: { ...this.state.master.pitch, on: false },
+      softClip: { ...this.state.master.softClip, on: false },
+      imager: { ...this.state.master.imager, on: false, width: 1 },
     };
     const tracks = this.state.tracks.map((track) =>
       track.kind === 'vocal'
@@ -1850,7 +2249,8 @@ class StudioStore {
   }
 
   private gridSeconds(beatsPerBar = 4): number {
-    const beat = 60 / this.state.bpm;
+    // the grid follows the 2× slow-song setting (same tempo the beat lines & metronome use)
+    const beat = 60 / effectiveBpm(this.state);
     switch (this.state.manual.grid) {
       case '1/4':
         return beat;
@@ -2193,6 +2593,673 @@ class StudioStore {
     }
   }
 
+  /* ------------------------------------------------- project hub */
+
+  /** Saves the current project into the in-memory snapshot registry + metadata list. */
+  private stashCurrentProject() {
+    const st = this.state;
+    if (st.view === 'hub') return;
+    const snap: StudioState = {
+      ...st,
+      view: 'studio',
+      toast: null,
+      isPlaying: false,
+      isRecording: false,
+      playhead: 0,
+      tune: { ...st.tune, open: false },
+    };
+    projectSnapshots.set(st.currentProjectId, snap);
+    const meta = projectMetaOf(st, st.projects.find((p) => p.id === st.currentProjectId));
+    const projects = upsertMeta(st.projects, meta);
+    this.state = { ...st, projects };
+    saveProjectMetas(projects);
+  }
+
+  /** Closes the current workspace (pausing playback) and shows the project hub. */
+  openHub() {
+    if (this.state.view === 'hub') return;
+    if (this.state.isPlaying) this.pause();
+    if (this.state.isRecording) this.cancelRecording();
+    this.stashCurrentProject();
+    this.commit({ view: 'hub' });
+  }
+
+  /** Starts a fresh project without restarting the app; the old one stays in the hub. */
+  newProject(name?: string) {
+    if (this.state.view !== 'hub') {
+      if (this.state.isPlaying) this.pause();
+      if (this.state.isRecording) this.cancelRecording();
+      this.stashCurrentProject();
+    }
+    engine.stopMetronome();
+    const fresh = initialState();
+    let next: StudioState = { ...fresh, view: 'studio', mobileTab: 'sources' };
+    const cleanName = name?.trim();
+    if (cleanName) {
+      next = {
+        ...next,
+        currentProjectName: cleanName,
+        projects: upsertMeta(next.projects, { ...next.projects[0], name: cleanName }),
+        assistant: { ...next.assistant, trackId: next.tracks.find((t) => t.kind === 'vocal')?.id ?? null },
+      };
+      saveProjectMetas(next.projects);
+    }
+    this.state = next;
+    this.emit();
+    this.toast(`새 프로젝트 ‘${next.currentProjectName}’ 시작 · 허브에 ${next.projects.length}개 프로젝트`, 'ok');
+  }
+
+  /** Switches to a project listed in the hub (restores its full state within this session). */
+  openProject(id: string) {
+    const st = this.state;
+    const meta = st.projects.find((p) => p.id === id);
+    if (!meta) {
+      this.toast('프로젝트를 찾을 수 없습니다.', 'err');
+      return;
+    }
+    if (id === st.currentProjectId) {
+      this.commit({ view: 'studio' });
+      return;
+    }
+    if (st.isPlaying) this.pause();
+    if (st.isRecording) this.cancelRecording();
+    this.stashCurrentProject();
+    const snap = projectSnapshots.get(id);
+    if (!snap) {
+      // after a page reload the previous session's audio buffers are gone → start clean under the same name
+      this.newProject(meta.name);
+      this.toast(`이전 세션의 오디오는 브라우저 메모리에 남아 있지 않아 새 작업으로 열었습니다 · ‘${meta.name}’`, 'info');
+      return;
+    }
+    engine.stopMetronome();
+    const restored: StudioState = {
+      ...snap,
+      view: 'studio',
+      mobileTab: 'sources',
+      toast: null,
+      isPlaying: false,
+      isRecording: false,
+      playhead: 0,
+      projects: this.state.projects,
+      currentProjectId: id,
+      currentProjectName: meta.name,
+    };
+    this.state = restored;
+    this.emit();
+    this.toast(`‘${meta.name}’ 프로젝트를 열었습니다 · ${meta.tracks}트랙 · ${meta.clips}클립 · ${meta.bpm}BPM`, 'ok');
+  }
+
+  renameProject(name: string) {
+    const clean = name.trim();
+    if (!clean) return;
+    const st = this.state;
+    const meta = projectMetaOf({ ...st, currentProjectName: clean }, st.projects.find((p) => p.id === st.currentProjectId));
+    const projects = upsertMeta(st.projects, meta);
+    if (projectSnapshots.has(st.currentProjectId)) {
+      const snap = projectSnapshots.get(st.currentProjectId)!;
+      projectSnapshots.set(st.currentProjectId, { ...snap, currentProjectName: clean });
+    }
+    saveProjectMetas(projects);
+    this.commit({ currentProjectName: clean, projects });
+  }
+
+  deleteProject(id: string) {
+    projectSnapshots.delete(id);
+    const projects = this.state.projects.filter((p) => p.id !== id);
+    saveProjectMetas(projects);
+    if (id === this.state.currentProjectId) {
+      this.newProject();
+      return;
+    }
+    this.commit({ projects });
+    this.toast('프로젝트를 목록에서 삭제했습니다.', 'info');
+  }
+
+  /* --------------------------------------------- AI assistant & chain */
+
+  private patchAssistant(patch: Partial<AssistantState>) {
+    this.commit({ assistant: { ...this.state.assistant, ...patch } });
+  }
+
+  /** The track the assistant works on: chosen one, else the first vocal with clips. */
+  private assistantTrack(): Track | undefined {
+    const st = this.state;
+    const byId = st.assistant.trackId ? st.tracks.find((t) => t.id === st.assistant.trackId && t.kind === 'vocal') : undefined;
+    if (byId && byId.clips.length) return byId;
+    return st.tracks.find((t) => t.kind === 'vocal' && t.clips.length) ?? st.tracks.find((t) => t.clips.length);
+  }
+
+  setAssistantTrack(trackId: string) {
+    const track = this.state.tracks.find((t) => t.id === trackId);
+    if (!track) return;
+    this.patchAssistant({ trackId, role: track.role ?? 'main', draft: null });
+  }
+
+  setAssistantRole(role: TrackRole) {
+    this.patchAssistant({ role, draft: null });
+  }
+
+  setAssistantStyle(style: AssistantStyle) {
+    this.patchAssistant({ style, draft: null });
+  }
+
+  setTrackRole(trackId: string, role: TrackRole) {
+    const tracks = this.state.tracks.map((t) => (t.id === trackId ? { ...t, role } : t));
+    const assistant = this.state.assistant.trackId === trackId ? { ...this.state.assistant, role, draft: null } : this.state.assistant;
+    this.commit({ tracks, assistant }, true);
+    this.toast(`트랙 역할 → ${ROLE_LABELS[role]}`, 'info');
+  }
+
+  /** Builds a draft proposal (measure-only; nothing is written into the project until confirmed). */
+  async buildAssistantDraft() {
+    if (this.state.assistant.busy) return;
+    const st = this.state;
+    const track = this.assistantTrack();
+    if (!track) {
+      this.toast('AI 어시스턴트를 실행할 보컬 트랙이 없습니다. 먼저 녹음하거나 가상 마이크로 테이크를 만들어 주세요.', 'err');
+      return;
+    }
+    const clip = track.clips[0];
+    const buf = clip ? engine.getBuffer(clip.bufferId) : undefined;
+    if (!buf) {
+      this.toast('트랙의 오디오 원본을 찾을 수 없습니다.', 'err');
+      return;
+    }
+    const role = st.assistant.role;
+    this.patchAssistant({ busy: true, step: '테이크 분석 · 공진 · 치찰음 · 다이내믹 · 압축 여부 측정', draft: null, trackId: track.id });
+    await new Promise((r) => setTimeout(r, 30));
+    try {
+      const pcm = pcmFromAudioBuffer(buf);
+      const harmonyCount = st.tracks.reduce(
+        (n, t) => n + t.clips.filter((c) => c.harmony || t.role === 'harmony' || t.role === 'backing').length,
+        0,
+      );
+      const proposal = buildAssistantProposal({
+        trackId: track.id,
+        trackName: track.name,
+        trackKind: track.kind,
+        role,
+        style: st.assistant.style,
+        fx: normalizeFx(track.fx),
+        master: st.master,
+        groupFx: st.groupFx,
+        pcm,
+        harmonyCount,
+        key: st.master.pitch.key,
+        scale: st.master.pitch.scale,
+      });
+      this.patchAssistant({
+        busy: false,
+        step: '',
+        draft: proposal,
+        lastMessage: `미리보기 준비 완료 · ${proposal.steps.length}단계 — 확인 후 [적용]을 누르세요`,
+      });
+    } catch (err) {
+      this.patchAssistant({ busy: false, step: '' });
+      this.toast(`어시스턴트 미리보기 실패: ${(err as Error).message}`, 'err');
+    }
+  }
+
+  discardAssistantDraft() {
+    this.patchAssistant({ draft: null, lastMessage: '미리보기를 취소했습니다' });
+  }
+
+  /** Toggles a step on the draft before applying it. */
+  toggleDraftStep(stepId: string) {
+    const draft = this.state.assistant.draft;
+    if (!draft) return;
+    const steps = draft.steps.map((s) => (s.id === stepId ? { ...s, enabled: !s.enabled } : s));
+    this.patchAssistant({ draft: { ...draft, steps } });
+  }
+
+  /** Applies the confirmed draft: writes every enabled step into track FX / group / master + chain history. */
+  applyAssistantDraft() {
+    const st = this.state;
+    const draft = st.assistant.draft;
+    if (!draft) {
+      this.toast('먼저 어시스턴트 미리보기를 만들어 주세요.', 'err');
+      return;
+    }
+    const enabledSteps = draft.steps.filter((s) => s.enabled);
+    if (!enabledSteps.length) {
+      this.toast('적용할 단계가 없습니다. 미리보기에서 단계를 켜 주세요.', 'err');
+      return;
+    }
+    let tracks = st.tracks.map((t) => ({ ...t, clips: [...t.clips] }));
+    let master = st.master;
+    let groupFx = st.groupFx;
+    const diagnostics = { ...st.diagnostics };
+    const history: AssistantHistoryEntry[] = [];
+    for (const step of enabledSteps) {
+      if (step.target === 'track' && step.trackId) {
+        const track = tracks.find((t) => t.id === step.trackId);
+        if (!track) continue;
+        let fx = normalizeFx(track.fx);
+        if (step.plugin === 'doubler') {
+          const clip = track.clips.find((c) => c.harmony) ?? track.clips[0];
+          const src = clip ? engine.getBuffer(clip.bufferId) : undefined;
+          if (clip && src) {
+            const delayMs = step.values.delayMs ?? 14;
+            const doubledPcm = stereoDoublePcm(pcmFromAudioBuffer(src), delayMs);
+            const doubledId = engine.addBuffer(pcmToAudioBuffer(doubledPcm));
+            diagnostics[doubledId] = diagnosticOfPcm(doubledPcm);
+            tracks = tracks.map((t) =>
+              t.id !== track.id ? t : { ...t, clips: t.clips.map((c) => (c.id === clip.id ? { ...c, stereoDouble: true, doubledBufferId: doubledId } : c)) },
+            );
+          }
+        } else {
+          fx = applyTrackStep(fx, step.plugin, step.values, true);
+          if (step.plugin === 'rider') {
+            const src = track.clips[0] ? engine.getBuffer(track.clips[0].bufferId) : undefined;
+            if (src) {
+              const ride = vocalRidePcm(pcmFromAudioBuffer(src), { strength: fx.rider.strength, targetDb: fx.rider.targetDb, maxRangeDb: fx.rider.rangeDb });
+              fx.rider.curve = Array.from(ride.curveDb, (v) => Math.round(v * 100) / 100);
+            }
+          }
+          tracks = tracks.map((t) => (t.id === track.id ? { ...t, fx } : t));
+        }
+      } else if (step.target === 'group') {
+        groupFx = applyGroupStep(groupFx, step.values, true);
+      } else if (step.target === 'master') {
+        master = applyMasterStep(master, step.values, true);
+      }
+      history.push(historyFromStep(step, step.trackId ? tracks.find((t) => t.id === step.trackId)?.name ?? draft.trackName : draft.trackName, draft));
+    }
+    const assistant: AssistantState = {
+      ...st.assistant,
+      busy: false,
+      step: '',
+      trackId: draft.trackId,
+      history: [...history, ...st.assistant.history].slice(0, 40),
+      appliedCount: st.assistant.appliedCount + 1,
+      lastMessage: `확인 후 적용 완료 · ${enabledSteps.length}단계가 체인에 반영됐습니다`,
+    };
+    this.commit({ tracks, master, groupFx, diagnostics, assistant }, true);
+    this.toast(`AI 어시스턴트 적용 완료 · ${enabledSteps.length}단계 (체인에서 개별 ON/OFF·수치 수정 가능)`, 'ok');
+  }
+
+  /** Re-applies a single history entry (toggle or value edit) to its track/group/master target. */
+  private applyHistoryEntry(entry: AssistantHistoryEntry, tracks: Track[], master: MasterSettings, groupFx: GroupFx, diagnostics: Record<string, ClipDiagnostic>) {
+    if (entry.plugin === 'doubler') {
+      const track = tracks.find((t) => t.id === entry.trackId);
+      if (!track) return { tracks, master, groupFx, diagnostics };
+      const next = tracks.map((t) =>
+        t.id !== track.id ? t : { ...t, clips: t.clips.map((c) => (c.harmony || c.doubledBufferId ? { ...c, stereoDouble: entry.active } : c)) },
+      );
+      return { tracks: next, master, groupFx, diagnostics };
+    }
+    if (entry.target === 'track' && entry.trackId) {
+      const whenOn = entry.active;
+      const next = tracks.map((t) => {
+        if (t.id !== entry.trackId) return t;
+        let fx = applyTrackStep(normalizeFx(t.fx), entry.plugin, entry.values, whenOn);
+        if (entry.plugin === 'rider' && whenOn) {
+          const src = t.clips[0] ? engine.getBuffer(t.clips[0].bufferId) : undefined;
+          if (src) {
+            const ride = vocalRidePcm(pcmFromAudioBuffer(src), { strength: fx.rider.strength, targetDb: fx.rider.targetDb, maxRangeDb: fx.rider.rangeDb });
+            fx.rider.curve = Array.from(ride.curveDb, (v) => Math.round(v * 100) / 100);
+          }
+        }
+        if (entry.plugin === 'reverb') {
+          fx.reverb = whenOn ? fx.reverb : 0;
+          fx.delay = whenOn ? fx.delay : 0;
+        }
+        return { ...t, fx };
+      });
+      return { tracks: next, master, groupFx, diagnostics };
+    }
+    if (entry.target === 'group') {
+      const g = entry.active ? applyGroupStep(groupFx, entry.values, true) : { ...groupFx, on: false };
+      return { tracks, master, groupFx: g, diagnostics };
+    }
+    if (entry.target === 'master') {
+      const m = entry.active ? applyMasterStep(master, entry.values, true) : { ...master, softClip: { ...master.softClip, on: false }, imager: { ...master.imager, on: false } };
+      return { tracks, master: m, groupFx, diagnostics };
+    }
+    return { tracks, master, groupFx, diagnostics };
+  }
+
+  /** Individual ON/OFF for a chain history row. */
+  toggleAssistantHistory(id: string) {
+    const entry = this.state.assistant.history.find((h) => h.id === id);
+    if (!entry) return;
+    const next: AssistantHistoryEntry = { ...entry, active: !entry.active };
+    const history = this.state.assistant.history.map((h) => (h.id === id ? next : h));
+    const res = this.applyHistoryEntry(next, this.state.tracks, this.state.master, this.state.groupFx, this.state.diagnostics);
+    this.commit({ ...res, assistant: { ...this.state.assistant, history } }, true);
+    this.toast(`체인 ‘${entry.label}’ ${next.active ? 'ON' : 'OFF'} · ${entry.trackName}`, 'info');
+  }
+
+  /** Individual numeric edit on a chain history row. */
+  editAssistantHistoryValue(id: string, key: string, value: number) {
+    const entry = this.state.assistant.history.find((h) => h.id === id);
+    if (!entry) return;
+    const ed = entry.editable.find((e) => e.key === key);
+    const clamped = ed ? clamp(value, ed.min, ed.max) : value;
+    const next: AssistantHistoryEntry = {
+      ...entry,
+      values: { ...entry.values, [key]: clamped },
+      editable: entry.editable.map((e) => (e.key === key ? { ...e, value: clamped } : e)),
+    };
+    const history = this.state.assistant.history.map((h) => (h.id === id ? next : h));
+    const res = this.applyHistoryEntry(next, this.state.tracks, this.state.master, this.state.groupFx, this.state.diagnostics);
+    this.commit({ ...res, assistant: { ...this.state.assistant, history } }, true);
+  }
+
+  /* --------------------------------------------- artificial harmony */
+
+  private mainVocalTrack(): Track | undefined {
+    const st = this.state;
+    const vocals = st.tracks.filter((t) => t.kind === 'vocal' && t.clips.length && t.role !== 'harmony');
+    return vocals.find((t) => t.role === 'main' || t.role === 'rap' || t.role === undefined) ?? vocals[0];
+  }
+
+  /** AI 화음: copies the main vocal take and pitch-shifts it to the MR scale (3rd·5th·octave). */
+  generateHarmony(interval: HarmonyInterval, formantAuto = true) {
+    const main = this.mainVocalTrack();
+    if (!main) {
+      this.toast('메인 보컬 테이크가 필요합니다. 먼저 녹음하거나 가상 마이크로 테이크를 만들어 주세요.', 'err');
+      return;
+    }
+    const clip = main.clips[0];
+    const buf = engine.getBuffer(clip.bufferId);
+    if (!buf) {
+      this.toast('메인 보컬의 원본 오디오를 찾을 수 없습니다.', 'err');
+      return;
+    }
+    const info = HARMONY_INTERVALS.find((h) => h.value === interval);
+    if (!info) return;
+    const key = this.state.master.pitch.key;
+    const scale = this.state.master.pitch.scale;
+    // formant correction keeps the singer's own timbre: higher harmonies pull the formant back down
+    const formant = formantAuto ? (interval === 'octave-above' ? -2.5 : interval === 'octave-below' ? 2.5 : info.steps > 0 ? -1.5 : 1.5) : 0;
+    this.toast(`인공 화음 생성 중… 메인 보컬을 ${info.label} 로 피치 시프트`, 'info');
+    void (async () => {
+      await new Promise((r) => setTimeout(r, 30));
+      try {
+        const res = generateHarmonyPcm(pcmFromAudioBuffer(buf), { key, scale, interval, formantSemis: formant });
+        const outBuf = pcmToAudioBuffer(res.pcm);
+        const created = this.addClip(outBuf, 'vocal', `${main.name} · 화음 ${info.label}`, clip.start, {
+          newTrack: true,
+          role: 'harmony',
+          trackName: `화음 ${info.label}`,
+          autoAnalyze: false,
+          clipExtra: {
+            offset: clip.offset,
+            duration: outBuf.duration,
+            formant,
+            alignTo: 'main',
+            harmony: {
+              interval,
+              sourceClipId: clip.id,
+              steps: info.steps,
+              meanShiftSemis: res.meanShiftSemis,
+              voicedRatio: res.voicedRatio,
+              createdAt: Date.now(),
+            },
+          },
+        });
+        const harmonyInfo: HarmonyResultInfo = {
+          at: Date.now(),
+          interval,
+          label: info.label,
+          trackId: created.trackId,
+          clipId: created.clipId,
+          meanShiftSemis: res.meanShiftSemis,
+          voicedRatio: res.voicedRatio,
+          formantSemis: formant,
+        };
+        const tracks = this.state.tracks.map((t) => (t.id === created.trackId ? { ...t, role: 'harmony' as TrackRole } : t));
+        this.commit({ harmony: harmonyInfo, tracks });
+        this.toast(
+          `인공 화음 ‘${info.label}’ 생성 · 평균 ${res.meanShiftSemis.toFixed(1)}반음 이동 · 포먼트 ${formant >= 0 ? '+' : ''}${formant}st 보정 · 메인 보컬 파형에 맞춤`,
+          'ok',
+        );
+      } catch (err) {
+        this.toast(`화음 생성 실패: ${(err as Error).message}`, 'err');
+      }
+    })();
+  }
+
+  /** Stereo doubler: splits a single harmony/backing take into decorrelated L/R with a Haas delay. */
+  applyStereoDoubler(clipId?: string | null, delayMs = 14) {
+    let found: { track: Track; clip: Clip } | null = clipId ? findClipIn(this.state, clipId) : selectSelectedClip(this.state);
+    if (!found || !found.clip.harmony) {
+      const harmonyClips = this.state.tracks.flatMap((track) => track.clips.filter((c) => c.harmony).map((clip) => ({ track, clip })));
+      if (harmonyClips.length) found = harmonyClips[harmonyClips.length - 1];
+    }
+    if (!found) {
+      this.toast('스테레오 더블링을 적용할 화음·보컬 클립을 선택하세요.', 'err');
+      return;
+    }
+    const { track, clip } = found;
+    if (clip.stereoDouble) {
+      this.commit(
+        { tracks: this.state.tracks.map((t) => (t.id !== track.id ? t : { ...t, clips: t.clips.map((c) => (c.id === clip.id ? { ...c, stereoDouble: false } : c)) })) },
+        true,
+      );
+      this.toast('스테레오 더블러 OFF · 원래 화음(모노)으로 되돌렸습니다.', 'info');
+      return;
+    }
+    const buf = engine.getBuffer(clip.bufferId);
+    if (!buf) {
+      this.toast('화음 원본 오디오를 찾을 수 없습니다.', 'err');
+      return;
+    }
+    const pcm = stereoDoublePcm(pcmFromAudioBuffer(buf), delayMs);
+    const doubledId = engine.addBuffer(pcmToAudioBuffer(pcm));
+    const stats = measureStereoStats(pcm);
+    const diagnostics = { ...this.state.diagnostics, [doubledId]: diagnosticOfPcm(pcm) };
+    this.commit(
+      {
+        diagnostics,
+        tracks: this.state.tracks.map((t) =>
+          t.id !== track.id ? t : { ...t, clips: t.clips.map((c) => (c.id === clip.id ? { ...c, stereoDouble: true, doubledBufferId: doubledId } : c)) },
+        ),
+      },
+      true,
+    );
+    this.toast(
+      `스테레오 더블러 ON · 좌우 분리 + ${delayMs}ms 지연 · L/R 상관도 ${stats.correlation.toFixed(2)} → 넓은 스테레오`,
+      'ok',
+    );
+  }
+
+  /** Aligns a harmony track to the main vocal waveform (not the bar grid) via envelope cross-correlation. */
+  alignHarmonyToMain(trackId?: string | null) {
+    const st = this.state;
+    const track = trackId ? st.tracks.find((t) => t.id === trackId) : st.tracks.find((t) => t.role === 'harmony' && t.clips.length) ?? st.tracks.find((t) => t.id === st.selectedTrackId);
+    const main = this.mainVocalTrack();
+    const hClip = track?.clips[0];
+    const mClip = main?.clips[0];
+    if (!track || !hClip || !main || !mClip || track.id === main.id) {
+      this.toast('화음 트랙과 메인 보컬 테이크가 모두 있어야 파형에 맞출 수 있습니다.', 'err');
+      return;
+    }
+    const hBuf = engine.getBuffer(hClip.bufferId);
+    const mBuf = engine.getBuffer(mClip.bufferId);
+    if (!hBuf || !mBuf) {
+      this.toast('원본 오디오를 찾을 수 없습니다.', 'err');
+      return;
+    }
+    const lag = waveformLagSeconds(pcmFromAudioBuffer(hBuf), pcmFromAudioBuffer(mBuf), hClip.offset, mClip.offset);
+    const newStart = Math.max(0, Math.round((mClip.start - lag) * 1000) / 1000);
+    this.commit(
+      {
+        tracks: st.tracks.map((t) =>
+          t.id !== track.id ? t : { ...t, clips: t.clips.map((c) => (c.id === hClip.id ? { ...c, start: newStart, alignTo: 'main' as const } : c)) },
+        ),
+        selectedTrackId: track.id,
+        selectedClipId: hClip.id,
+      },
+      true,
+    );
+    this.toast(`화음 ‘${track.name}’을 메인 보컬 파형에 맞춤 · 오프셋 ${lag >= 0 ? '+' : ''}${(lag * 1000).toFixed(0)}ms`, 'ok');
+  }
+
+  /* --------------------------------------------- timing edit & alignment */
+
+  /** AI 박자 정렬: snaps each detected transient (word start) to the grid, keeps the tail. */
+  alignTiming(clipId?: string | null) {
+    const sel = clipId ? findClipIn(this.state, clipId) : selectSelectedClip(this.state);
+    if (!sel) {
+      this.toast('AI 박자 정렬할 클립을 먼저 선택하세요.', 'err');
+      return;
+    }
+    const { track, clip } = sel;
+    const buf = engine.getBuffer(clip.bufferId);
+    if (!buf) {
+      this.toast('원본 오디오를 찾을 수 없습니다.', 'err');
+      return;
+    }
+    const grid = this.gridSeconds();
+    if (grid <= 0) {
+      this.toast('그리드를 먼저 선택해 주세요. (1/4 · 1/8 · 1/16)', 'err');
+      return;
+    }
+    const bpmEff = effectiveBpm(this.state);
+    const pcm = pcmFromAudioBuffer(buf);
+    const transients = detectTransientsPcm(pcm).map((t) => t.time + clip.offset);
+    const res = timeWarpToGridPcm(pcm, transients, grid, { maxShiftSec: grid * 0.5, offsetSec: clip.offset });
+    if (res.snapped === 0) {
+      this.toast(
+        `박자 정렬 · 박자선(${(grid * 1000).toFixed(0)}ms)에서 ${(grid * 500).toFixed(0)}ms 넘게 벗어난 시작점이 없습니다 (시작점 ${res.total}개 검사)`,
+        'info',
+      );
+      return;
+    }
+    const outBuf = pcmToAudioBuffer(res.pcm);
+    const bufferId = engine.addBuffer(outBuf);
+    const diagnostics = { ...this.state.diagnostics, [bufferId]: diagnosticOfPcm(res.pcm) };
+    const prevAlign = clip.timingAlign;
+    const info: TimingAlignInfo = {
+      grid: this.state.manual.grid,
+      bpm: bpmEff,
+      snapped: res.snapped,
+      total: res.total,
+      shiftsMs: res.shiftsMs.map((v) => Math.round(v * 10) / 10),
+      appliedAt: Date.now(),
+      originalBufferId: prevAlign?.originalBufferId ?? clip.bufferId,
+      originalDuration: prevAlign?.originalDuration ?? clip.duration,
+    };
+    const tracks = this.state.tracks.map((t) =>
+      t.id !== track.id
+        ? t
+        : { ...t, clips: t.clips.map((c) => (c.id === clip.id ? { ...c, bufferId, duration: outBuf.duration, timingAlign: info } : c)) },
+    );
+    this.commit({ tracks, diagnostics, selectedTrackId: track.id, selectedClipId: clip.id }, true);
+    const moved = res.shiftsMs.filter((v) => v !== 0);
+    const avg = moved.length ? moved.reduce((a, b) => a + b, 0) / moved.length : 0;
+    const maxAbs = moved.length ? Math.max(...moved.map(Math.abs)) : 0;
+    this.toast(
+      `AI 박자 정렬 · 시작점 ${res.snapped}/${res.total}개를 ${this.state.manual.grid} 박자선(${bpmEff}BPM)에 스냅 · 평균 ${avg >= 0 ? '+' : ''}${avg.toFixed(0)}ms (최대 ${maxAbs.toFixed(0)}ms) · 꼬리 유지`,
+      'ok',
+    );
+  }
+
+  undoTimingAlign(clipId?: string | null) {
+    const sel = clipId ? findClipIn(this.state, clipId) : selectSelectedClip(this.state);
+    if (!sel || !sel.clip.timingAlign) {
+      this.toast('되돌릴 박자 정렬이 없습니다.', 'err');
+      return;
+    }
+    const { track, clip } = sel;
+    const ta = clip.timingAlign as NonNullable<Clip['timingAlign']>;
+    const orig = engine.getBuffer(ta.originalBufferId);
+    if (!orig) {
+      this.toast('원래 오디오를 찾을 수 없습니다.', 'err');
+      return;
+    }
+    const tracks = this.state.tracks.map((t) =>
+      t.id !== track.id
+        ? t
+        : {
+            ...t,
+            clips: t.clips.map((c) =>
+              c.id === clip.id ? { ...c, bufferId: ta.originalBufferId, duration: orig.duration, timingAlign: undefined } : c,
+            ),
+          },
+    );
+    this.commit({ tracks, selectedTrackId: track.id, selectedClipId: clip.id }, true);
+    this.toast('AI 박자 정렬을 되돌렸습니다 · 원래 타이밍으로 복구', 'ok');
+  }
+
+  /** Manual timing line at the playhead (local seconds). */
+  addTimingMark(clipId?: string | null) {
+    const sel = clipId ? findClipIn(this.state, clipId) : selectSelectedClip(this.state);
+    if (!sel) {
+      this.toast('타이밍 선을 추가할 클립을 먼저 선택하세요.', 'err');
+      return;
+    }
+    const { track, clip } = sel;
+    const local = clamp(Math.round((this.state.playhead - clip.start) * 100) / 100, 0, Math.max(0, clip.duration));
+    const marks = [...(clip.timingMarks ?? []), { id: uid('tm'), t: local }].sort((a, b) => a.t - b.t);
+    this.commit(
+      { tracks: this.state.tracks.map((t) => (t.id !== track.id ? t : { ...t, clips: t.clips.map((c) => (c.id === clip.id ? { ...c, timingMarks: marks } : c)) })) },
+      true,
+    );
+    this.toast(`타이밍 선 추가 · ${local.toFixed(2)}초 (총 ${marks.length}개)`, 'ok');
+  }
+
+  removeTimingMark(clipId: string, markId: string) {
+    const found = findClipIn(this.state, clipId);
+    if (!found) return;
+    const { track, clip } = found;
+    const marks = (clip.timingMarks ?? []).filter((m) => m.id !== markId);
+    this.commit(
+      { tracks: this.state.tracks.map((t) => (t.id !== track.id ? t : { ...t, clips: t.clips.map((c) => (c.id === clip.id ? { ...c, timingMarks: marks } : c)) })) },
+      true,
+    );
+  }
+
+  undoLastTimingMark(clipId?: string | null) {
+    const sel = clipId ? findClipIn(this.state, clipId) : selectSelectedClip(this.state);
+    if (!sel || !(sel.clip.timingMarks ?? []).length) {
+      this.toast('되돌릴 타이밍 선이 없습니다.', 'err');
+      return;
+    }
+    const { track, clip } = sel;
+    const marks = (clip.timingMarks ?? []).slice(0, -1);
+    this.commit(
+      { tracks: this.state.tracks.map((t) => (t.id !== track.id ? t : { ...t, clips: t.clips.map((c) => (c.id === clip.id ? { ...c, timingMarks: marks } : c)) })) },
+      true,
+    );
+    this.toast(`마지막 타이밍 선을 되돌렸습니다 · 남은 ${marks.length}개`, 'info');
+  }
+
+  /* --------------------------------------------- free-hand pitch draw & formant */
+
+  setClipPitchDraw(clipId: string, points: PitchDrawPoint[] | null) {
+    const found = findClipIn(this.state, clipId);
+    if (!found) return;
+    const { track, clip } = found;
+    const clean = points && points.length >= 2 ? [...points].sort((a, b) => a.t - b.t) : undefined;
+    this.commit(
+      {
+        tracks: this.state.tracks.map((t) =>
+          t.id !== track.id ? t : { ...t, clips: t.clips.map((c) => (c.id === clip.id ? { ...c, pitchDraw: clean } : c)) },
+        ),
+      },
+      true,
+    );
+  }
+
+  /** Mira Formant: shifts the vocal body (formants) without changing pitch. */
+  setClipFormant(clipId: string, semis: number) {
+    const found = findClipIn(this.state, clipId);
+    if (!found) return;
+    const { track, clip } = found;
+    const value = Math.round(clamp(semis, -6, 6) * 2) / 2;
+    this.commit(
+      {
+        tracks: this.state.tracks.map((t) =>
+          t.id !== track.id ? t : { ...t, clips: t.clips.map((c) => (c.id === clip.id ? { ...c, formant: value === 0 ? undefined : value } : c)) },
+        ),
+      },
+      true,
+    );
+  }
+
   /* ------------------------------------------------------------ library */
 
   async renderLibrary(mode: 'mix' | 'master', engineName: 'builtin' | 'euphona' | 'roex' = 'builtin') {
@@ -2478,6 +3545,133 @@ function maxEnd(tracks: Track[]): number {
   let end = 0;
   for (const t of tracks) for (const c of t.clips) end = Math.max(end, c.start + c.duration);
   return end;
+}
+
+/** Build a browser AudioBuffer from a pure PCM object (no AudioContext required). */
+function pcmToAudioBuffer(pcm: Pcm): AudioBuffer {
+  const len = Math.max(1, pcm.channels[0]?.length ?? 1);
+  const buf = new AudioBuffer({ numberOfChannels: Math.max(1, pcm.channels.length), length: len, sampleRate: pcm.sampleRate });
+  for (let c = 0; c < pcm.channels.length; c++) buf.getChannelData(c).set(pcm.channels[c]);
+  return buf;
+}
+
+/** Real-time mistake detection stats for a take (clipping runs / low input level). */
+function diagnosticOfPcm(pcm: Pcm): ClipDiagnostic {
+  const c = detectClippingPcm(pcm);
+  return {
+    peakDb: Math.round(c.peakDb * 10) / 10,
+    rmsDb: Math.round(c.rmsDb * 10) / 10,
+    clippedSamples: c.clippedSamples,
+    clippedRuns: c.clippedRuns,
+    lowLevel: c.lowLevel,
+    durationSec: Math.round(c.durationSec * 100) / 100,
+  };
+}
+
+/**
+ * Envelope cross-correlation lag (seconds) of a harmony take against the main vocal take.
+ * Returns L such that harmony(t) ≈ main(t − L) → the harmony must be moved L earlier to align.
+ */
+function waveformLagSeconds(h: Pcm, m: Pcm, hOffset: number, mOffset: number): number {
+  const envAt = (pcm: Pcm, offset: number, t: number): number => {
+    const ch = pcm.channels[0];
+    const sr = pcm.sampleRate;
+    const start = Math.floor((offset + Math.max(0, t - 0.01)) * sr);
+    const end = Math.floor((offset + Math.max(0, t + 0.01)) * sr);
+    let s = 0;
+    let n = 0;
+    for (let i = Math.max(0, start); i < Math.min(ch.length, end); i++) {
+      s += ch[i] * ch[i];
+      n++;
+    }
+    return Math.sqrt(s / Math.max(1, n));
+  };
+  const dur = Math.min(pcmDurationOf(h, hOffset), pcmDurationOf(m, mOffset), 20);
+  if (dur < 0.3) return 0;
+  const step = 0.02;
+  const count = Math.floor(dur / step);
+  const he: number[] = [];
+  const me: number[] = [];
+  for (let i = 0; i < count; i++) {
+    he.push(envAt(h, hOffset, i * step));
+    me.push(envAt(m, mOffset, i * step));
+  }
+  const maxLagSteps = Math.min(12, Math.floor(count / 4));
+  let bestLag = 0;
+  let bestScore = -Infinity;
+  for (let lag = -maxLagSteps; lag <= maxLagSteps; lag++) {
+    let s = 0;
+    let n = 0;
+    for (let i = 0; i < count; i++) {
+      const j = i - lag;
+      if (j < 0 || j >= count) continue;
+      s += he[i] * me[j];
+      n++;
+    }
+    const score = n ? s / n : 0;
+    if (score > bestScore) {
+      bestScore = score;
+      bestLag = lag;
+    }
+  }
+  return bestLag * step;
+}
+
+function pcmDurationOf(pcm: Pcm, offset: number): number {
+  return Math.max(0, (pcm.channels[0]?.length ?? 0) / pcm.sampleRate - offset);
+}
+
+/* ------------------------------------------------------ mistake HUD selector */
+
+export interface MistakeItem {
+  id: string;
+  kind: 'clip' | 'low' | 'overlap';
+  severity: 'warn' | 'bad';
+  title: string;
+  detail: string;
+}
+
+/**
+ * Real-time mistake list shown by the HUD: clipped waveforms, too-quiet takes and overlapping
+ * audio events. Live input problems (clip / low level during recording) are added by the HUD
+ * itself from the engine's input meter.
+ */
+export function selectMistakes(state: StudioState): MistakeItem[] {
+  const out: MistakeItem[] = [];
+  for (const track of state.tracks) {
+    for (const clip of track.clips) {
+      const d = state.diagnostics[clip.bufferId];
+      if (!d) continue;
+      if (d.clippedRuns > 0 || d.clippedSamples > 30) {
+        out.push({
+          id: `clip_${clip.id}`,
+          kind: 'clip',
+          severity: 'bad',
+          title: '파형 깨짐 (클리핑)',
+          detail: `${track.name} · ${clip.name} — ${d.clippedRuns}구간 / ${d.clippedSamples}샘플 (피크 ${d.peakDb.toFixed(1)}dBFS)`,
+        });
+      }
+      if (d.lowLevel) {
+        out.push({
+          id: `low_${clip.id}`,
+          kind: 'low',
+          severity: 'warn',
+          title: '입력 레벨 너무 작음',
+          detail: `${track.name} · ${clip.name} — 피크 ${d.peakDb.toFixed(1)}dBFS · RMS ${d.rmsDb.toFixed(1)}dB`,
+        });
+      }
+    }
+  }
+  for (const hit of findOverlaps(state.tracks)) {
+    out.push({
+      id: `ov_${hit.aId}_${hit.bId}`,
+      kind: 'overlap',
+      severity: 'warn',
+      title: '겹친 오디오 이벤트',
+      detail: `${hit.trackName} — ‘${hit.aName}’ ↔ ‘${hit.bName}’ ${hit.start.toFixed(2)}–${hit.end.toFixed(2)}s (${hit.seconds.toFixed(2)}초 겹침)`,
+    });
+  }
+  return out;
 }
 
 export const store = new StudioStore();

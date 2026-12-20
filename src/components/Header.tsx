@@ -23,6 +23,17 @@ export function Header() {
         </div>
       </div>
 
+      <button
+        className={`hub-open-btn ${state.view === 'hub' ? 'on' : ''}`}
+        type="button"
+        data-test="hub-open"
+        title="프로젝트 허브 — 작업을 닫고 다음 곡 열기"
+        onClick={() => actions.openHub()}
+      >
+        <span className="hub-open-ico">🗂</span>
+        <span className="hub-open-name">{state.currentProjectName}</span>
+      </button>
+
       <nav className="view-tabs">
         <button
           type="button"

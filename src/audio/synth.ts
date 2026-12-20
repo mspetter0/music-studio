@@ -222,7 +222,9 @@ function toBuffer(m: Mixer, sampleRate: number, tailSeconds = 0.5): AudioBuffer 
 }
 
 function chordNotes(rootMidi: number, quality: 'maj' | 'min'): number[] {
-  return quality === 'maj' ? [0, 4, 7, 12] : [0, 3, 7, 12];
+  // absolute MIDI notes of the triad (+ octave) rooted at rootMidi — callers pass midiToFreq(n)
+  const intervals = quality === 'maj' ? [0, 4, 7, 12] : [0, 3, 7, 12];
+  return intervals.map((iv) => rootMidi + iv);
 }
 
 /* ------------------------------------------------------------ instruments */
@@ -270,7 +272,7 @@ export function renderPattern(steps: boolean[][], instrument: InstrumentKind, op
         if (!on) return;
         const semi = prog[r];
         const quality: 'maj' | 'min' = opts.scale === 'minor' ? (r === 0 ? 'min' : 'maj') : (r === 2 ? 'min' : 'maj');
-        const root = 45 + rootPc + semi;
+        const root = 48 + rootPc + semi;
         chordNotes(root, quality).forEach((n, i) => {
           addTone(m, c * bar + 0.01, bar * 0.98, midiToFreq(n), 0.2, {
             attack: 0.35,
@@ -314,7 +316,8 @@ export function renderBackingTrack(opts: RenderOptions): AudioBuffer {
 
   for (let b = 0; b < bars; b++) {
     const ci = b % 4;
-    const root = 45 + rootPc + prog[ci];
+    // C3-based root: key A minor → A2/A3.. (the old 45+rootPc anchor played a semitone-shifted key)
+    const root = 48 + rootPc + prog[ci];
     const t = b * bar;
     // pad
     chordNotes(root, quality[ci]).forEach((n, i) =>
@@ -368,7 +371,8 @@ export function renderVocalTake(opts: RenderOptions & { bars?: number; seed?: nu
     for (let q = 0; q < 4; q++) {
       const idx = (b * 4 + q) % degrees.length;
       const deg = degrees[idx];
-      const midi = 57 + rootPc + scale[deg % 7] + (deg >= 7 ? 12 : 0);
+      // C4-based melody: key A minor → A4.. (matches the selected key/scale)
+      const midi = 60 + rootPc + scale[deg % 7] + (deg >= 7 ? 12 : 0);
       const t = b * 4 * beat + q * beat;
       const detune = (rnd() * 2 - 1) * 38; // intentional drift for the corrector
       addTone(m, t + 0.02, beat * 0.94, midiToFreq(midi), 0.42, {

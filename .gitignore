@@ -5,3 +5,4 @@ test/fixtures/*.wav
 test/last-*.json
 *.log
 .DS_Store
+test/.unit-build/

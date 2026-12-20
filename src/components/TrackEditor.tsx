@@ -2,15 +2,23 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { actions, selectSelectedClip, useStudio } from '../store';
 import { engine } from '../audio/engine';
 import { formatTime } from '../audio/wav';
+import { findOverlaps } from '../audio/dsp';
 import { Meter } from './ui';
-import type { Clip, Track } from '../types';
+import type { Clip, GridDivision, Track } from '../types';
+
+const GRID_DIVS: GridDivision[] = ['1/4', '1/8', '1/16'];
+
+export function gridStepOf(bpm: number, double: boolean, division: GridDivision): number {
+  const beat = 60 / (double ? bpm * 2 : bpm);
+  return division === '1/4' ? beat : division === '1/8' ? beat / 2 : beat / 4;
+}
 
 const HEAD_W = 152;
 const LANE_H = 96;
 
 export function TrackEditor() {
   const state = useStudio();
-  const { tracks, zoom, playhead, length } = state;
+  const { tracks, zoom, playhead, length, grid } = state;
   const laneW = Math.max(420, Math.round(length * zoom));
   const lanesH = tracks.length * LANE_H;
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -30,16 +38,31 @@ export function TrackEditor() {
     ctx.fillStyle = '#0c1117';
     ctx.fillRect(0, 0, laneW, 28);
     const step = zoom >= 70 ? 1 : zoom >= 34 ? 2 : zoom >= 16 ? 5 : 10;
-    const beat = 60 / state.bpm;
+    const effBpm = grid.double ? state.bpm * 2 : state.bpm;
+    const beat = 60 / effBpm;
+    const barLen = beat * state.beatsPerBar;
+    const sub = gridStepOf(state.bpm, grid.double, grid.division);
     // bar grid
-    ctx.strokeStyle = 'rgba(148,163,184,0.13)';
+    ctx.strokeStyle = 'rgba(148,163,184,0.16)';
     ctx.lineWidth = 1;
-    for (let t = 0; t <= length; t += beat * state.beatsPerBar) {
+    for (let t = 0; t <= length; t += barLen) {
       const x = Math.round(t * zoom) + 0.5;
       ctx.beginPath();
       ctx.moveTo(x, 0);
       ctx.lineTo(x, 28);
       ctx.stroke();
+    }
+    // beat & subdivision grid (박자선 · 2× Grid)
+    if (grid.on) {
+      for (let t = 0, i = 0; t <= length; t += sub, i++) {
+        const x = Math.round(t * zoom) + 0.5;
+        const isBeat = Math.abs(t / beat - Math.round(t / beat)) < 1e-4;
+        ctx.strokeStyle = isBeat ? 'rgba(34,211,238,0.42)' : 'rgba(148,163,184,0.2)';
+        ctx.beginPath();
+        ctx.moveTo(x, isBeat ? 14 : 20);
+        ctx.lineTo(x, 28);
+        ctx.stroke();
+      }
     }
     ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
     ctx.textBaseline = 'middle';
@@ -53,7 +76,7 @@ export function TrackEditor() {
       ctx.fillStyle = '#7c8b9e';
       ctx.fillText(formatTime(t, false), x + 4, 11);
     }
-  }, [laneW, zoom, length, state.bpm, state.beatsPerBar]);
+  }, [laneW, zoom, length, state.bpm, state.beatsPerBar, grid.on, grid.double, grid.division]);
 
   const onRuler = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -88,6 +111,49 @@ export function TrackEditor() {
           </button>
         </div>
         <div className="toolbar-right">
+          <div className="grid-controls" role="group" aria-label="박자선 · 메트로놈">
+            <button
+              className={`tool-btn small ${grid.on ? 'on' : ''}`}
+              data-test="grid-toggle"
+              title="타임라인 박자선(Grid) 켜기/끄기"
+              onClick={() => actions.toggleGrid()}
+              type="button"
+            >
+              ▦ 박자선
+            </button>
+            <button
+              className={`tool-btn small ${grid.double ? 'on' : ''}`}
+              data-test="grid-double"
+              title="느린 곡은 2× 박자선·메트로놈으로 볼 수 있습니다"
+              onClick={() => actions.toggleGridDouble()}
+              type="button"
+            >
+              2×
+            </button>
+            <div className="grid-divs">
+              {GRID_DIVS.map((d) => (
+                <button
+                  key={d}
+                  className={`grid-div-btn ${grid.on && grid.division === d ? 'on' : ''}`}
+                  data-test={`grid-div-${d}`}
+                  title={`박자선 간격 ${d}`}
+                  onClick={() => actions.setGridDivision(d)}
+                  type="button"
+                >
+                  {d}
+                </button>
+              ))}
+            </div>
+            <button
+              className={`tool-btn small ${state.metronome ? 'on' : ''}`}
+              data-test="grid-metronome"
+              title={`메트로놈 (${Math.round(grid.double ? state.bpm * 2 : state.bpm)} BPM)`}
+              onClick={() => actions.toggleMetronome()}
+              type="button"
+            >
+              🥁
+            </button>
+          </div>
           <span className="zoom-label">줌</span>
           <button className="mini-btn xs" onClick={() => actions.setZoom(zoom - 6)} type="button">
             −
@@ -225,8 +291,10 @@ function TrackLane({
     ctx.fillStyle = selected ? 'rgba(34,211,238,0.045)' : 'rgba(255,255,255,0.012)';
     ctx.fillRect(0, 0, width, LANE_H);
 
-    // bar grid
-    const bar = (60 / state.bpm) * state.beatsPerBar;
+    // bar grid (+ beat / subdivision grid when 박자선 is on, 2× doubles it)
+    const effBpm = state.grid.double ? state.bpm * 2 : state.bpm;
+    const beatLen = 60 / effBpm;
+    const bar = beatLen * state.beatsPerBar;
     ctx.strokeStyle = 'rgba(148,163,184,0.07)';
     for (let t = 0; t < width / zoom; t += bar) {
       const x = Math.round(t * zoom) + 0.5;
@@ -234,6 +302,24 @@ function TrackLane({
       ctx.moveTo(x, 0);
       ctx.lineTo(x, LANE_H);
       ctx.stroke();
+    }
+    if (state.grid.on) {
+      const sub = gridStepOf(state.bpm, state.grid.double, state.grid.division);
+      for (let t = 0; t < width / zoom; t += sub) {
+        const isBeat = Math.abs(t / beatLen - Math.round(t / beatLen)) < 1e-4;
+        ctx.strokeStyle = isBeat ? 'rgba(34,211,238,0.11)' : 'rgba(148,163,184,0.055)';
+        const x = Math.round(t * zoom) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, LANE_H);
+        ctx.stroke();
+      }
+    }
+    const overlaps = findOverlaps([{ id: track.id, name: track.name, clips: track.clips }]);
+    const overlapIds = new Set<string>();
+    for (const h of overlaps) {
+      overlapIds.add(h.aId);
+      overlapIds.add(h.bId);
     }
 
     displayClips.forEach(({ clip, preview }) => {
@@ -247,6 +333,22 @@ function TrackLane({
       ctx.strokeStyle = selectedClipId === clip.id || preview ? track.color : hexA(track.color, 0.55);
       ctx.lineWidth = selectedClipId === clip.id || preview ? 1.6 : 1;
       ctx.stroke();
+      // 겹친 오디오 이벤트 — 같은 트랙에서 두 클립이 동시에 소리나는 구간
+      if (overlapIds.has(clip.id)) {
+        ctx.save();
+        ctx.setLineDash([4, 3]);
+        ctx.strokeStyle = 'rgba(248,113,113,0.95)';
+        ctx.lineWidth = 1.6;
+        roundedRect(ctx, x + 1.5, y + 1.5, Math.max(2, w - 3), Math.max(2, h - 3), 4);
+        ctx.stroke();
+        ctx.restore();
+        if (w > 34) {
+          ctx.fillStyle = '#fca5a5';
+          ctx.font = '8px ui-monospace, monospace';
+          ctx.textBaseline = 'bottom';
+          ctx.fillText('겹침!', x + 5, y + h - 3);
+        }
+      }
 
       const peaks = engine.getPeaks(clip.bufferId, 3200);
       const buffer = engine.getBuffer(clip.bufferId);
@@ -315,13 +417,34 @@ function TrackLane({
       }
     });
 
+    // manual timing lines (타이밍 선)
+    for (const { clip } of displayClips) {
+      for (const m of clip.timingMarks ?? []) {
+        const tx = Math.round((clip.start + m.t) * zoom) + 0.5;
+        if (tx < 0 || tx > width) continue;
+        ctx.strokeStyle = 'rgba(251,191,36,0.92)';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(tx, 4);
+        ctx.lineTo(tx, LANE_H - 4);
+        ctx.stroke();
+        ctx.fillStyle = '#fbbf24';
+        ctx.beginPath();
+        ctx.moveTo(tx - 4, 3);
+        ctx.lineTo(tx + 4, 3);
+        ctx.lineTo(tx, 9);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+
     // playhead line inside lane
     ctx.strokeStyle = 'rgba(248,113,113,0.75)';
     ctx.beginPath();
     ctx.moveTo(Math.round(playhead * zoom) + 0.5, 0);
     ctx.lineTo(Math.round(playhead * zoom) + 0.5, LANE_H);
     ctx.stroke();
-  }, [width, zoom, displayClips, track.color, selectedClipId, selected, playhead, state.bpm, state.beatsPerBar]);
+  }, [width, zoom, displayClips, track.color, track.id, track.name, track.clips, selectedClipId, selected, playhead, state.bpm, state.beatsPerBar, state.grid.on, state.grid.double, state.grid.division]);
 
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();

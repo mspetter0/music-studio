@@ -3,7 +3,8 @@ import {
   measureLevels,
   measureLufs,
 } from './analysis';
-import type { Clip, EngineProject, MeterData, ScaleName, Track } from '../types';
+import { pcmFromAudioBuffer, trackPitchPcm, truePeakDbOfWindow, type PitchPoint } from './dsp';
+import type { Clip, EngineProject, GroupFx, MeterData, ScaleName, Track, TrackFx } from '../types';
 import { uid } from './wav';
 
 const WORKLET_URL = `${import.meta.env.BASE_URL}pitch-shifter.js`;
@@ -35,18 +36,25 @@ const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
 
 interface TrackChain {
   input: GainNode;
+  rider: AudioWorkletNode | null;
   gate: AudioWorkletNode | null;
   hp: BiquadFilterNode;
   low: BiquadFilterNode;
   mid: BiquadFilterNode;
   high: BiquadFilterNode;
+  eq8: AudioWorkletNode | null;
   comp: DynamicsCompressorNode;
+  compSat: WaveShaperNode;
+  makeup: GainNode;
+  deEsser: AudioWorkletNode | null;
   pan: StereoPannerNode;
   vol: GainNode;
   analyser: AnalyserNode;
   sendVerb: GainNode;
   sendDelay: GainNode;
   kind: Track['kind'];
+  /** true when the track routes into the backing group bus */
+  backing: boolean;
 }
 
 interface LiveGraph {
@@ -57,11 +65,53 @@ interface LiveGraph {
   masterMid: BiquadFilterNode;
   masterHigh: BiquadFilterNode;
   masterComp: DynamicsCompressorNode;
+  softClip: WaveShaperNode;
   masterLimiter: DynamicsCompressorNode;
+  imager: AudioWorkletNode | null;
   analyser: AnalyserNode;
+  analyserL: AnalyserNode | null;
+  analyserR: AnalyserNode | null;
+  group: GroupChain | null;
   tracks: Map<string, TrackChain>;
   sources: AudioBufferSourceNode[];
 }
+
+interface GroupChain {
+  input: GainNode;
+  low: BiquadFilterNode;
+  mid: BiquadFilterNode;
+  high: BiquadFilterNode;
+  comp: DynamicsCompressorNode;
+  gain: GainNode;
+}
+
+function isBackingTrack(track: Track): boolean {
+  return track.role === 'backing' || track.role === 'harmony' || track.kind === 'inst';
+}
+
+/** WaveShaper curve: linear (identity) when off, tanh drive + ceiling when on. */
+function masterSoftClipCurve(on: boolean, driveDb: number, ceiling: number): Float32Array {
+  const points = 2048;
+  const curve = new Float32Array(points);
+  const g = Math.pow(10, Math.max(0, driveDb) / 20);
+  const norm = Math.tanh(g);
+  for (let i = 0; i < points; i++) {
+    const x = (i / (points - 1)) * 2 - 1;
+    curve[i] = on ? (Math.tanh(x * g) / norm) * ceiling : x;
+  }
+  return curve;
+}
+
+const IDENTITY_CURVE = masterSoftClipCurve(false, 0, 1);
+const FET_DRIVE_CURVE: Float32Array = (() => {
+  const c = new Float32Array(2048);
+  const k = 1.4;
+  for (let i = 0; i < 2048; i++) {
+    const x = (i / 2047) * 2 - 1;
+    c[i] = Math.tanh(x * k) / k;
+  }
+  return c;
+})();
 
 /** -0.5 dBFS: the take never reaches full scale, so nothing downstream can clip on it. */
 export const RECORD_CEILING = 0.944;
@@ -108,7 +158,11 @@ export class AudioEngine {
   buffers = new Map<string, AudioBuffer>();
   peakCache = new Map<string, Float32Array>();
   pitchCache = new Map<string, Float32Array>();
+  /** detected pitch frames per buffer id — used by the free-hand pitch draw line */
+  pitchFramesCache = new Map<string, PitchPoint[]>();
   previewId: string | null = null;
+  /** loudness block ring for the short-term LUFS meter */
+  private loudBlocks: number[] = [];
 
   private live: LiveGraph | null = null;
   private previewSource: AudioBufferSourceNode | null = null;
@@ -139,6 +193,7 @@ export class AudioEngine {
   private smoothPeak = 0;
   private smoothRms = 0;
   private smoothLufs = -70;
+  private smoothTruePeak = -120;
 
   async ensure(): Promise<AudioContext> {
     if (!this.ctx) {
@@ -276,6 +331,12 @@ export class AudioEngine {
     masterComp.attack.value = 0.008;
     masterComp.release.value = 0.18;
 
+    // premaster soft clipper (before the look-ahead limiter) — identity curve when off
+    const softClip = ctx.createWaveShaper();
+    const softClipOn = masterFx && project.master.softClip.on;
+    softClip.curve = (softClipOn ? masterSoftClipCurve(true, project.master.softClip.driveDb, 0.97) : IDENTITY_CURVE) as Float32Array<ArrayBuffer>;
+    softClip.oversample = 'none';
+
     const masterLimiter = ctx.createDynamicsCompressor();
     masterLimiter.threshold.value = masterFx && project.master.limiterOn ? project.master.ceilingDb - 1.5 : 0;
     masterLimiter.ratio.value = masterFx && project.master.limiterOn ? 20 : 1;
@@ -287,10 +348,28 @@ export class AudioEngine {
     analyser.fftSize = 2048;
     analyser.smoothingTimeConstant = 0.4;
 
+    // stereo imager (after the limiter): mid/side width + mono bass; transparent at width 1
+    let imager: AudioWorkletNode | null = null;
+    if (opts.worklet) {
+      try {
+        imager = new AudioWorkletNode(ctx, 'stereo-imager', {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+          channelCount: 2,
+          channelCountMode: 'explicit',
+        });
+        const imgOn = masterFx && project.master.imager.on;
+        (imager.parameters.get('width') as AudioParam).value = imgOn ? project.master.imager.width : 1;
+        (imager.parameters.get('bassMonoHz') as AudioParam).value = imgOn ? project.master.imager.bassMonoHz : 0;
+      } catch {
+        imager = null;
+      }
+    }
+
     // 마지막 안전장치: 어떤 모드에서도 ±1.0을 넘는 샘플이 스피커나 WAV 로 나가지 않는다.
     // 룩어헤드 리미터는 천장(0.9999) 아래에서 **완전히 선형**이라 정상 음원의 음색·레벨을
-    // 건드리지 않고, 천장에 닿는 순간만 게인을 내린다. (예전에는 0.7부터 휘는 웨이브셰이퍼가
-    // 상시로 물려 있어서 0dBFS로 정규화된 업로드 파일이 정점마다 왜곡됐다.)
+    // 건드리지 않고, 천장에 닿는 순간만 게인을 내린다.
     let outLimiter: AudioWorkletNode | null = null;
     if (opts.worklet) {
       try {
@@ -302,7 +381,6 @@ export class AudioEngine {
           channelCountMode: 'explicit',
           processorOptions: { ceiling: OUTPUT_CEILING, lookahead: 0.003 },
         });
-        // processorOptions 는 AudioParam 을 바꾸지 않는다 — 기본값(0.944)에 머물지 않도록 직접 설정
         outLimiter.parameters.get('ceiling')?.setValueAtTime(OUTPUT_CEILING, 0);
         outLimiter.parameters.get('lookahead')?.setValueAtTime(0.003, 0);
       } catch {
@@ -312,18 +390,44 @@ export class AudioEngine {
 
     masterIn.connect(masterLow).connect(masterMid).connect(masterHigh).connect(masterComp);
     masterComp.connect(masterGain);
-    masterGain.connect(masterLimiter);
+    masterGain.connect(softClip);
+    softClip.connect(masterLimiter);
+    let afterLimit: AudioNode = masterLimiter;
+    if (imager) {
+      masterLimiter.connect(imager);
+      afterLimit = imager;
+    }
     if (outLimiter) {
-      masterLimiter.connect(outLimiter);
-      outLimiter.connect(analyser);
+      afterLimit.connect(outLimiter);
+      afterLimit = outLimiter;
     } else {
       const guard = ctx.createWaveShaper();
       guard.curve = softClipCurve(OUTPUT_CEILING, 2048, 0.985) as Float32Array<ArrayBuffer>;
       guard.oversample = 'none';
-      masterLimiter.connect(guard);
-      guard.connect(analyser);
+      afterLimit.connect(guard);
+      afterLimit = guard;
     }
+    afterLimit.connect(analyser);
     analyser.connect(ctx.destination);
+
+    // L/R analysers for the True Peak / stereo width meter (tapped, not routed to output)
+    let analyserL: AnalyserNode | null = null;
+    let analyserR: AnalyserNode | null = null;
+    try {
+      const splitter = ctx.createChannelSplitter(2);
+      afterLimit.connect(splitter);
+      analyserL = ctx.createAnalyser();
+      analyserL.fftSize = 2048;
+      analyserL.smoothingTimeConstant = 0.2;
+      analyserR = ctx.createAnalyser();
+      analyserR.fftSize = 2048;
+      analyserR.smoothingTimeConstant = 0.2;
+      splitter.connect(analyserL, 0);
+      splitter.connect(analyserR, 1);
+    } catch {
+      analyserL = null;
+      analyserR = null;
+    }
 
     const convolver = ctx.createConvolver();
     convolver.buffer = this.makeImpulse(ctx);
@@ -340,12 +444,66 @@ export class AudioEngine {
     delay.connect(delayFeedback).connect(delay);
     delay.connect(delayReturn).connect(masterIn);
 
+    // ---- backing vocal group bus (harmony · backing · chorus) -------------------------
+    let group: GroupChain | null = null;
+    const gfx: GroupFx | undefined = project.groupFx;
+    if (gfx && gfx.on && trackFx) {
+      const gIn = ctx.createGain();
+      const gLow = ctx.createBiquadFilter();
+      gLow.type = 'lowshelf';
+      gLow.frequency.value = 200;
+      gLow.gain.value = gfx.eq.low;
+      const gMid = ctx.createBiquadFilter();
+      gMid.type = 'peaking';
+      gMid.frequency.value = 1800;
+      gMid.Q.value = 1;
+      gMid.gain.value = gfx.eq.mid;
+      const gHigh = ctx.createBiquadFilter();
+      gHigh.type = 'highshelf';
+      gHigh.frequency.value = 7000;
+      gHigh.gain.value = gfx.eq.high;
+      const gComp = ctx.createDynamicsCompressor();
+      gComp.threshold.value = gfx.comp.on ? gfx.comp.threshold : 0;
+      gComp.ratio.value = gfx.comp.on ? gfx.comp.ratio : 1;
+      gComp.knee.value = gfx.comp.on ? 10 : 0;
+      gComp.attack.value = 0.008;
+      gComp.release.value = 0.18;
+      const gGain = ctx.createGain();
+      gGain.gain.value = dbToGain(gfx.gainDb);
+      gIn.connect(gLow).connect(gMid).connect(gHigh).connect(gComp).connect(gGain).connect(masterIn);
+      group = { input: gIn, low: gLow, mid: gMid, high: gHigh, comp: gComp, gain: gGain };
+    }
+
     const anySolo = project.tracks.some((t) => t.solo);
+    // "그룹만 솔로": when only backing-type tracks are soloed, drop the reverb/delay sends so
+    // the group can be auditioned dry (clean) without the space.
+    const onlyBackingSolo = anySolo && project.tracks.every((t) => !t.solo || isBackingTrack(t));
     const tracks = new Map<string, TrackChain>();
 
     for (const track of project.tracks) {
+      const fx: TrackFx = track.fx;
       const input = ctx.createGain();
       let head: AudioNode = input;
+
+      // vocal riding (section volume levelling) — a 10 ms dB gain curve from the store
+      let rider: AudioWorkletNode | null = null;
+      if (trackFx && opts.worklet && fx.rider.on && fx.rider.curve.length) {
+        try {
+          const curve = new Float32Array(fx.rider.curve);
+          rider = new AudioWorkletNode(ctx, 'gain-curve', {
+            numberOfInputs: 1,
+            numberOfOutputs: 1,
+            outputChannelCount: [2],
+            channelCount: 2,
+            channelCountMode: 'explicit',
+            processorOptions: { curve, hop: 0.01 },
+          });
+          head.connect(rider);
+          head = rider;
+        } catch {
+          rider = null;
+        }
+      }
 
       let gate: AudioWorkletNode | null = null;
       if (trackFx && opts.worklet) {
@@ -395,23 +553,72 @@ export class AudioEngine {
       head.connect(low).connect(mid).connect(high);
       head = high;
 
+      // 8-band dynamic EQ (resonance auto-cut + dynamic control)
+      let eq8: AudioWorkletNode | null = null;
+      if (trackFx && opts.worklet && fx.eq8.on && fx.eq8.bands.some((b) => b.on)) {
+        try {
+          eq8 = new AudioWorkletNode(ctx, 'dynamic-eq', {
+            numberOfInputs: 1,
+            numberOfOutputs: 1,
+            outputChannelCount: [2],
+            channelCount: 2,
+            channelCountMode: 'explicit',
+            processorOptions: { bands: fx.eq8.bands },
+          });
+          head.connect(eq8);
+          head = eq8;
+        } catch {
+          eq8 = null;
+        }
+      }
+
       const comp = ctx.createDynamicsCompressor();
       const tc = track.fx.comp;
+      const ctype = tc.type;
       comp.threshold.value = trackFx && tc.on ? tc.threshold : 0;
-      comp.ratio.value = trackFx && tc.on ? tc.ratio : 1;
-      comp.knee.value = trackFx && tc.on ? 10 : 0;
-      comp.attack.value = 0.006;
-      comp.release.value = 0.2;
+      comp.ratio.value = trackFx && tc.on ? (ctype === 'fet' ? Math.min(20, tc.ratio * 1.25) : tc.ratio) : 1;
+      comp.knee.value = trackFx && tc.on ? (ctype === 'fet' ? 2 : ctype === 'opto' ? 12 : 10) : 0;
+      comp.attack.value = ctype === 'fet' ? 0.002 : ctype === 'opto' ? 0.02 : 0.006;
+      comp.release.value = ctype === 'fet' ? 0.09 : ctype === 'opto' ? 0.25 : 0.2;
       head.connect(comp);
       head = comp;
+
+      // FET colour: gentle post-comp saturation (identity when not FET)
+      const compSat = ctx.createWaveShaper();
+      compSat.curve = (trackFx && tc.on && ctype === 'fet' ? FET_DRIVE_CURVE : IDENTITY_CURVE) as Float32Array<ArrayBuffer>;
+      compSat.oversample = 'none';
+      comp.connect(compSat);
+      head = compSat;
 
       const makeup = ctx.createGain();
       makeup.gain.value = trackFx && tc.on ? dbToGain(tc.makeup) : 1;
       head.connect(makeup);
+      head = makeup;
+
+      // de-esser (split band, after the compressor like a vocal chain)
+      let deEsser: AudioWorkletNode | null = null;
+      if (trackFx && opts.worklet && fx.deEsser.on) {
+        try {
+          deEsser = new AudioWorkletNode(ctx, 'de-esser', {
+            numberOfInputs: 1,
+            numberOfOutputs: 1,
+            outputChannelCount: [2],
+            channelCount: 2,
+            channelCountMode: 'explicit',
+            processorOptions: { freq: fx.deEsser.freq, ratio: 4 },
+          });
+          (deEsser.parameters.get('threshold') as AudioParam).value = fx.deEsser.threshold;
+          (deEsser.parameters.get('amount') as AudioParam).value = fx.deEsser.amount;
+          head.connect(deEsser);
+          head = deEsser;
+        } catch {
+          deEsser = null;
+        }
+      }
 
       const pan = ctx.createStereoPanner();
       pan.pan.value = trackFx ? track.pan : 0;
-      makeup.connect(pan);
+      head.connect(pan);
 
       const vol = ctx.createGain();
       const audible = !track.mute && (!anySolo || track.solo);
@@ -421,29 +628,64 @@ export class AudioEngine {
       const analyserNode = ctx.createAnalyser();
       analyserNode.fftSize = 512;
       vol.connect(analyserNode);
-      vol.connect(masterIn);
+      const backing = !!group && isBackingTrack(track);
+      if (backing && group) vol.connect(group.input);
+      else vol.connect(masterIn);
 
       const sendVerb = ctx.createGain();
-      sendVerb.gain.value = trackFx ? track.fx.reverb : 0;
+      sendVerb.gain.value = trackFx ? (onlyBackingSolo ? 0 : track.fx.reverb) : 0;
       const sendDelay = ctx.createGain();
-      sendDelay.gain.value = trackFx ? track.fx.delay : 0;
+      sendDelay.gain.value = trackFx ? (onlyBackingSolo ? 0 : track.fx.delay) : 0;
       vol.connect(sendVerb).connect(convolver);
       vol.connect(sendDelay).connect(delay);
 
+      // custom slot: user impulse response / tone-shaping preset (parallel wet path)
+      if (trackFx && fx.custom.on && fx.custom.irBufferId) {
+        const ir = this.buffers.get(fx.custom.irBufferId);
+        if (ir) {
+          const cLow = ctx.createBiquadFilter();
+          cLow.type = 'lowshelf';
+          cLow.frequency.value = 200;
+          cLow.gain.value = fx.custom.tone.low;
+          const cMid = ctx.createBiquadFilter();
+          cMid.type = 'peaking';
+          cMid.frequency.value = 1800;
+          cMid.Q.value = 1;
+          cMid.gain.value = fx.custom.tone.mid;
+          const cHigh = ctx.createBiquadFilter();
+          cHigh.type = 'highshelf';
+          cHigh.frequency.value = 7000;
+          cHigh.gain.value = fx.custom.tone.high;
+          const conv = ctx.createConvolver();
+          conv.buffer = ir;
+          const cMix = ctx.createGain();
+          cMix.gain.value = fx.custom.mix;
+          vol.connect(cLow).connect(cMid).connect(cHigh).connect(conv).connect(cMix);
+          if (backing && group) cMix.connect(group.input);
+          else cMix.connect(masterIn);
+        }
+      }
+
       tracks.set(track.id, {
         input,
+        rider,
         gate,
         hp,
         low,
         mid,
         high,
+        eq8,
         comp,
+        compSat,
+        makeup,
+        deEsser,
         pan,
         vol,
         analyser: analyserNode,
         sendVerb,
         sendDelay,
         kind: track.kind,
+        backing,
       });
     }
 
@@ -455,8 +697,13 @@ export class AudioEngine {
       masterMid,
       masterHigh,
       masterComp,
+      softClip,
       masterLimiter,
+      imager,
       analyser,
+      analyserL,
+      analyserR,
+      group,
       tracks,
       sources: [],
     };
@@ -473,8 +720,10 @@ export class AudioEngine {
         Math.abs(clip.pitchSemis ?? 0) > 0 ||
         Math.abs(clip.pitchCents ?? 0) > 0 ||
         Math.abs(speed - 1) > 1e-3 ||
+        Math.abs(clip.formant ?? 0) >= 0.05 ||
         (clip.pitchSegments ?? []).some((s) => Math.abs(s.cents) >= 1) ||
-        (clip.tuneNotes ?? []).some((n) => n.semis !== 0 || n.cents !== 0)
+        (clip.tuneNotes ?? []).some((n) => n.semis !== 0 || n.cents !== 0) ||
+        (clip.pitchDraw ?? []).length >= 2
       );
     };
     const anyShift = project.tracks.some((t) => t.clips.some((c) => needsShift(t, c)));
@@ -491,16 +740,18 @@ export class AudioEngine {
       for (const clip of track.clips) {
         const buffer = this.buffers.get(clip.bufferId);
         if (!buffer) continue;
+        // stereo doubler clips play their rendered L/R double take instead of the dry buffer
+        const playBuffer = clip.stereoDouble && clip.doubledBufferId ? this.buffers.get(clip.doubledBufferId) ?? buffer : buffer;
         const speed = clamp(clip.speed ?? 1, 0.5, 2);
         const usePitch = needsShift(track, clip);
         const relStart = clip.start - from;
         const skip = Math.max(0, from - clip.start); // timeline seconds skipped
         const bufStart = clip.offset + skip * speed;
-        const dur = Math.min(clip.duration - skip, (buffer.duration - bufStart) / speed);
+        const dur = Math.min(clip.duration - skip, (playBuffer.duration - bufStart) / speed);
         if (dur <= 0.012) continue;
         const t0 = when + Math.max(0, relStart);
         const src = ctx.createBufferSource();
-        src.buffer = buffer;
+        src.buffer = playBuffer;
         src.playbackRate.value = speed;
         const clipGain = ctx.createGain();
         const g = clip.gain;
@@ -530,6 +781,23 @@ export class AudioEngine {
             shifter.port.postMessage({ type: 'curve', ratios: curve, hop: 0.01, offset: 0 });
             tail.connect(shifter);
             tail = shifter;
+            // formant shift (Mira Formant) follows the pitch shifter per clip
+            if (Math.abs(clip.formant ?? 0) >= 0.05) {
+              try {
+                const formant = new AudioWorkletNode(ctx, 'formant-shifter', {
+                  numberOfInputs: 1,
+                  numberOfOutputs: 1,
+                  outputChannelCount: [2],
+                  channelCount: 2,
+                  channelCountMode: 'explicit',
+                  processorOptions: { semis: clip.formant },
+                });
+                tail.connect(formant);
+                tail = formant;
+              } catch {
+                /* keep pitch only */
+              }
+            }
           } catch {
             /* keep dry */
           }
@@ -570,41 +838,88 @@ export class AudioEngine {
     const steps = Math.max(2, Math.ceil(timelineDur / 0.01) + 2);
     const out = new Float32Array(steps);
     const tuneCents = this.tuneOffsetCurve(clip, steps);
+    // free-hand pitch line: where the user drew a curve, the voice follows the drawn line
+    const drawRaw = clip.pitchDraw && clip.pitchDraw.length >= 2 ? [...clip.pitchDraw].sort((a, b) => a.t - b.t) : null;
+    const drawFrames = drawRaw ? this.getPitchFrames(clip.bufferId, buffer) : null;
     for (let i = 0; i < steps; i++) {
       const local = i * 0.01;
       const bt = bufStart + local * speed;
       let r = 1;
-      if (base && base.length) {
-        const x = bt / 0.01;
-        const j = Math.max(0, Math.min(base.length - 1, Math.floor(x)));
-        const j2 = Math.min(base.length - 1, j + 1);
-        const f = Math.max(0, Math.min(1, x - j));
-        r = base[j] * (1 - f) + base[j2] * f;
-      }
       let cents = manualCents;
-      for (const s of segments) if (local >= s.start && local < s.end) cents += s.cents;
-      cents += tuneCents[i];
+      let drawCents: number | null = null;
+      if (drawRaw && drawFrames && drawFrames.length && local >= drawRaw[0].t && local <= drawRaw[drawRaw.length - 1].t) {
+        let target = drawRaw[drawRaw.length - 1].midi;
+        for (let k = 0; k < drawRaw.length - 1; k++) {
+          const a = drawRaw[k];
+          const b = drawRaw[k + 1];
+          if (local >= a.t && local <= b.t) {
+            const f = b.t - a.t > 1e-6 ? (local - a.t) / (b.t - a.t) : 0;
+            target = a.midi + (b.midi - a.midi) * f;
+            break;
+          }
+        }
+        const det = pitchFrameAt(drawFrames, bt);
+        if (det && det.clarity > 0.45 && det.freq > 0) {
+          drawCents = clamp((target - det.midi) * 100, -1200, 1200);
+        }
+      }
+      if (drawCents !== null) {
+        // drawn pitch overrides the automatic correction and blob offsets in its range
+        cents = manualCents + drawCents;
+      } else {
+        if (base && base.length) {
+          const x = bt / 0.01;
+          const j = Math.max(0, Math.min(base.length - 1, Math.floor(x)));
+          const j2 = Math.min(base.length - 1, j + 1);
+          const f = Math.max(0, Math.min(1, x - j));
+          r = base[j] * (1 - f) + base[j2] * f;
+        }
+        for (const s of segments) if (local >= s.start && local < s.end) cents += s.cents;
+        cents += tuneCents[i];
+      }
       out[i] = r * Math.pow(2, cents / 1200) / speed;
     }
     return out;
   }
 
+  private getPitchFrames(bufferId: string, buffer: AudioBuffer): PitchPoint[] {
+    let frames = this.pitchFramesCache.get(bufferId);
+    if (!frames) {
+      try {
+        frames = trackPitchPcm(pcmFromAudioBuffer(buffer));
+      } catch {
+        frames = [];
+      }
+      this.pitchFramesCache.set(bufferId, frames);
+    }
+    return frames;
+  }
+
   /**
-   * Per-10ms cents curve produced by the graphic tune editor: every syllable blob shifts the
-   * audio inside its own start/end range, cross-faded over ~30ms so neighbouring blobs do not click.
+   * Per-10ms cents curve produced by the graphic tune editor. Each syllable blob shifts only
+   * its **body** (bodyStart..bodyEnd) when those fields exist — the attack and tail stay
+   * untouched so the natural expression of the word is preserved (자연스러움/몸통 튠).
+   * Older notes without body fields apply to the full start..end range.
    */
   private tuneOffsetCurve(clip: Clip, steps: number): Float32Array {
     const notes = clip.tuneNotes;
     const curve = new Float32Array(steps);
+    const mask = new Uint8Array(steps);
     if (!notes || !notes.length) return curve;
     let any = false;
     for (const n of notes) {
       const cents = n.semis * 100 + n.cents;
       if (!cents) continue;
       any = true;
-      const from = Math.max(0, Math.floor(n.start / 0.01));
-      const to = Math.min(steps - 1, Math.ceil(n.end / 0.01));
-      for (let k = from; k <= to; k++) curve[k] = cents;
+      const hasBody = typeof n.bodyStart === 'number' && typeof n.bodyEnd === 'number' && (n.bodyEnd as number) - (n.bodyStart as number) >= 0.03;
+      const bs = hasBody ? (n.bodyStart as number) : n.start;
+      const be = hasBody ? (n.bodyEnd as number) : n.end;
+      const from = Math.max(0, Math.ceil(bs / 0.01));
+      const to = Math.min(steps - 1, Math.floor(be / 0.01));
+      for (let k = from; k <= to; k++) {
+        curve[k] = cents;
+        mask[k] = 1;
+      }
     }
     if (!any) return curve;
     const tmp = new Float32Array(steps);
@@ -617,6 +932,8 @@ export class AudioEngine {
       }
       curve.set(tmp);
     }
+    // zero everything outside the bodies → attack & tail are bit-for-bit untouched
+    for (let i = 0; i < steps; i++) if (!mask[i]) curve[i] = 0;
     return curve;
   }
 
@@ -625,6 +942,8 @@ export class AudioEngine {
   async play(project: EngineProject, from: number): Promise<void> {
     const ctx = await this.ensure();
     this.stopSources();
+    this.loudBlocks = [];
+    this.smoothTruePeak = -120;
     const workletOk = this.workletReady;
     const when = ctx.currentTime + 0.08;
     const graph = this.buildGraph(ctx, project, { mode: 'live', worklet: workletOk });
@@ -686,6 +1005,7 @@ export class AudioEngine {
     if (!graph || !this.ctx) return;
     const now = this.ctx.currentTime;
     const anySolo = project.tracks.some((t) => t.solo);
+    const onlyBackingSolo = anySolo && project.tracks.every((t) => !t.solo || isBackingTrack(t));
     const bypass = project.master.bypass;
     for (const track of project.tracks) {
       const chain = graph.tracks.get(track.id);
@@ -700,10 +1020,35 @@ export class AudioEngine {
       chain.hp.type = fx ? 'highpass' : 'peaking';
       chain.hp.gain.setTargetAtTime(0, now, 0.03);
       chain.hp.frequency.setTargetAtTime(fx && track.fx.highpass > 24 ? track.fx.highpass : 20, now, 0.03);
-      chain.comp.threshold.setTargetAtTime(fx && track.fx.comp.on ? track.fx.comp.threshold : 0, now, 0.03);
-      chain.comp.ratio.setTargetAtTime(fx && track.fx.comp.on ? track.fx.comp.ratio : 1, now, 0.03);
-      chain.sendVerb.gain.setTargetAtTime(fx ? track.fx.reverb : 0, now, 0.05);
-      chain.sendDelay.gain.setTargetAtTime(fx ? track.fx.delay : 0, now, 0.05);
+      const tc = track.fx.comp;
+      const ctype = tc.type;
+      chain.comp.threshold.setTargetAtTime(fx && tc.on ? tc.threshold : 0, now, 0.03);
+      chain.comp.ratio.setTargetAtTime(fx && tc.on ? (ctype === 'fet' ? Math.min(20, tc.ratio * 1.25) : tc.ratio) : 1, now, 0.03);
+      chain.comp.knee.setTargetAtTime(fx && tc.on ? (ctype === 'fet' ? 2 : ctype === 'opto' ? 12 : 10) : 0, now, 0.03);
+      chain.comp.attack.setTargetAtTime(ctype === 'fet' ? 0.002 : ctype === 'opto' ? 0.02 : 0.006, now, 0.03);
+      chain.comp.release.setTargetAtTime(ctype === 'fet' ? 0.09 : ctype === 'opto' ? 0.25 : 0.2, now, 0.03);
+      chain.makeup.gain.setTargetAtTime(fx && tc.on ? dbToGain(tc.makeup) : 1, now, 0.03);
+      chain.compSat.curve = (fx && tc.on && ctype === 'fet' ? FET_DRIVE_CURVE : IDENTITY_CURVE) as Float32Array<ArrayBuffer>;
+      if (chain.eq8) {
+        try {
+          chain.eq8.port.postMessage({ type: 'bands', bands: fx && track.fx.eq8.on ? track.fx.eq8.bands : [] });
+        } catch {
+          /* port closed */
+        }
+      }
+      if (chain.deEsser) {
+        const pT = chain.deEsser.parameters.get('threshold');
+        const pA = chain.deEsser.parameters.get('amount');
+        pT?.setTargetAtTime(fx ? track.fx.deEsser.threshold : 0, now, 0.03);
+        pA?.setTargetAtTime(fx ? track.fx.deEsser.amount : 0, now, 0.03);
+        try {
+          chain.deEsser.port.postMessage({ type: 'config', freq: track.fx.deEsser.freq, ratio: 4 });
+        } catch {
+          /* port closed */
+        }
+      }
+      chain.sendVerb.gain.setTargetAtTime(fx ? (onlyBackingSolo ? 0 : track.fx.reverb) : 0, now, 0.05);
+      chain.sendDelay.gain.setTargetAtTime(fx ? (onlyBackingSolo ? 0 : track.fx.delay) : 0, now, 0.05);
       if (chain.gate) {
         const p = chain.gate.parameters.get('threshold');
         if (p) p.setTargetAtTime(fx && track.fx.gate.on ? track.fx.gate.threshold : -90, now, 0.03);
@@ -719,6 +1064,22 @@ export class AudioEngine {
     graph.masterComp.knee.setTargetAtTime(!bypass && m.comp.on ? 12 : 0, now, 0.05);
     graph.masterLimiter.threshold.setTargetAtTime(!bypass && m.limiterOn ? m.ceilingDb - 1.5 : 0, now, 0.05);
     graph.masterLimiter.ratio.setTargetAtTime(!bypass && m.limiterOn ? 20 : 1, now, 0.05);
+    graph.softClip.curve = (!bypass && m.softClip.on
+      ? masterSoftClipCurve(true, m.softClip.driveDb, 0.97)
+      : IDENTITY_CURVE) as Float32Array<ArrayBuffer>;
+    if (graph.imager) {
+      graph.imager.parameters.get('width')?.setTargetAtTime(!bypass && m.imager.on ? m.imager.width : 1, now, 0.05);
+      graph.imager.parameters.get('bassMonoHz')?.setTargetAtTime(!bypass && m.imager.on ? m.imager.bassMonoHz : 0, now, 0.05);
+    }
+    if (graph.group && project.groupFx) {
+      const g = project.groupFx;
+      graph.group.low.gain.setTargetAtTime(bypass ? 0 : g.eq.low, now, 0.05);
+      graph.group.mid.gain.setTargetAtTime(bypass ? 0 : g.eq.mid, now, 0.05);
+      graph.group.high.gain.setTargetAtTime(bypass ? 0 : g.eq.high, now, 0.05);
+      graph.group.comp.threshold.setTargetAtTime(!bypass && g.comp.on ? g.comp.threshold : 0, now, 0.05);
+      graph.group.comp.ratio.setTargetAtTime(!bypass && g.comp.on ? g.comp.ratio : 1, now, 0.05);
+      graph.group.gain.gain.setTargetAtTime(bypass ? 1 : dbToGain(g.gainDb), now, 0.05);
+    }
   }
 
   /* ---------------------------------------------------------------- meters */
@@ -748,7 +1109,18 @@ export class AudioEngine {
     if (!graph) {
       this.smoothPeak *= 0.85;
       this.smoothRms *= 0.85;
-      return { peakDb: -60, rmsDb: -60, lufs: -70 };
+      this.smoothTruePeak = -120;
+      this.loudBlocks = [];
+      return {
+        peakDb: -60,
+        rmsDb: -60,
+        lufs: -70,
+        truePeakDb: -120,
+        shortTermLufs: -70,
+        integratedLufs: -70,
+        stereoWidth: 0,
+        stereoCorr: 1,
+      };
     }
     const data = new Float32Array(graph.analyser.fftSize);
     graph.analyser.getFloatTimeDomainData(data);
@@ -762,12 +1134,66 @@ export class AudioEngine {
     const peakDb = 20 * Math.log10(Math.max(peak, 1e-6));
     const rms = Math.sqrt(sum / data.length);
     const rmsDb = 20 * Math.log10(Math.max(rms, 1e-6));
-    // momentary loudness approximation: K-weighted RMS of the same window
-    const lufs = -0.691 + 10 * Math.log10(Math.max(meanSquareKWeighted(data, this.contextSampleRate()), 1e-12));
+    // momentary loudness: K-weighted RMS of the same window
+    const msK = meanSquareKWeighted(data, this.contextSampleRate());
+    const lufs = -0.691 + 10 * Math.log10(Math.max(msK, 1e-12));
     this.smoothPeak = Math.max(peakDb, this.smoothPeak - 0.8);
     this.smoothRms = this.smoothRms * 0.6 + rmsDb * 0.4;
     this.smoothLufs = this.smoothLufs * 0.7 + lufs * 0.3;
-    return { peakDb: this.smoothPeak, rmsDb: this.smoothRms, lufs: this.smoothLufs };
+    // true peak of the output window (4× oversampled estimate)
+    const tp = truePeakDbOfWindow(data);
+    this.smoothTruePeak = Math.max(tp, this.smoothTruePeak - 0.6);
+    // short-term (≈ 3 s) and integrated loudness from 0.4 s block energies
+    if (msK > 1e-10) {
+      this.loudBlocks.push(msK);
+      if (this.loudBlocks.length > 900) this.loudBlocks.shift();
+    }
+    const recent = this.loudBlocks.slice(-28);
+    const stMean = recent.length ? recent.reduce((a, b) => a + b, 0) / recent.length : 0;
+    const shortTermLufs = stMean > 0 ? -0.691 + 10 * Math.log10(stMean) : -70;
+    let integratedLufs = -70;
+    if (this.loudBlocks.length) {
+      const allMean = this.loudBlocks.reduce((a, b) => a + b, 0) / this.loudBlocks.length;
+      const gate = -0.691 + 10 * Math.log10(allMean) - 10;
+      const gated = this.loudBlocks.filter((z) => -0.691 + 10 * Math.log10(Math.max(z, 1e-12)) > gate);
+      const gm = gated.length ? gated.reduce((a, b) => a + b, 0) / gated.length : allMean;
+      integratedLufs = gm > 0 ? -0.691 + 10 * Math.log10(gm) : -70;
+    }
+    // stereo width / L-R correlation from the split analysers
+    let stereoWidth = 0;
+    let stereoCorr = 1;
+    if (graph.analyserL && graph.analyserR) {
+      const dl = new Float32Array(graph.analyserL.fftSize);
+      const dr = new Float32Array(graph.analyserR.fftSize);
+      graph.analyserL.getFloatTimeDomainData(dl);
+      graph.analyserR.getFloatTimeDomainData(dr);
+      let ll = 0;
+      let rr = 0;
+      let lr = 0;
+      let mid = 0;
+      let side = 0;
+      for (let i = 0; i < dl.length; i++) {
+        ll += dl[i] * dl[i];
+        rr += dr[i] * dr[i];
+        lr += dl[i] * dr[i];
+        const m = (dl[i] + dr[i]) * 0.5;
+        const sd = (dl[i] - dr[i]) * 0.5;
+        mid += m * m;
+        side += sd * sd;
+      }
+      stereoCorr = lr / Math.sqrt(ll * rr + 1e-12);
+      stereoWidth = clamp(Math.sqrt(side / Math.max(mid + side, 1e-12)) * 1.8, 0, 1.5);
+    }
+    return {
+      peakDb: this.smoothPeak,
+      rmsDb: this.smoothRms,
+      lufs: this.smoothLufs,
+      truePeakDb: this.smoothTruePeak,
+      shortTermLufs,
+      integratedLufs,
+      stereoWidth,
+      stereoCorr,
+    };
   }
 
   /* ------------------------------------------------------------- metronome */
@@ -1329,6 +1755,18 @@ export class AudioEngine {
 }
 
 /* K-weighting for the live loudness meter (same curves as the offline measurement). */
+function pitchFrameAt(frames: PitchPoint[], t: number): PitchPoint | null {
+  if (!frames.length) return null;
+  // frames are 40 ms apart starting at 0; the analysis window is 128 ms so centre it on t
+  const hop = 0.04;
+  const idx = Math.floor((t - 0.03) / hop);
+  if (idx < 0 || idx >= frames.length) {
+    if (idx < 0) return frames[0];
+    return frames[frames.length - 1];
+  }
+  return frames[idx];
+}
+
 function meanSquareKWeighted(samples: Float32Array, sampleRate: number): number {
   // BS.1770-ish: high shelf (+4 dB @ 1.7 kHz) then high pass (38 Hz)
   const shelf = biquadHighShelf(sampleRate, 1681.97, 3.99, 0.707);

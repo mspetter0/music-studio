@@ -160,6 +160,71 @@ export function MasterPanel() {
 
       <MasterMeters />
 
+      <div className="fx-group premaster">
+        <div className="fx-head">
+          <span>프리마스터 체인</span>
+          <span className="fx-note">EQ → 컴프 → 소프트 클립 → 리미터 → 이미저</span>
+        </div>
+        <div className="pm-chain">
+          <span className="pm-node on">EQ</span>
+          <span className="pm-node on">컴프</span>
+          <span className={`pm-node ${m.softClip.on ? 'on' : ''}`}>소프트 클립</span>
+          <span className={`pm-node ${m.limiterOn ? 'on' : ''}`}>리미터</span>
+          <span className={`pm-node ${m.imager.on ? 'on' : ''}`}>이미저</span>
+        </div>
+        <div className="fx-head">
+          <span>소프트 클리퍼 <em>CLIP</em></span>
+          <Toggle on={m.softClip.on} onChange={(on) => actions.setMaster({ softClip: { ...m.softClip, on } })} small testId="softclip-toggle" />
+        </div>
+        <div className="knob-row">
+          <Knob
+            label="DRIVE"
+            value={m.softClip.driveDb}
+            min={0}
+            max={12}
+            step={0.5}
+            defaultValue={3}
+            onChange={(v) => actions.setMaster({ softClip: { ...m.softClip, driveDb: v } })}
+            format={(v) => `+${v.toFixed(1)}dB`}
+            color="#fb923c"
+          />
+          <div className="mini-stat wide">
+            <span>역할</span>
+            <b>리미터 앞단 포화</b>
+            <span>천장</span>
+            <b>0.97</b>
+          </div>
+        </div>
+        <div className="fx-head">
+          <span>스테레오 이미저 <em>IMAGER</em></span>
+          <Toggle on={m.imager.on} onChange={(on) => actions.setMaster({ imager: { ...m.imager, on } })} small testId="imager-toggle" />
+        </div>
+        <div className="knob-row">
+          <Knob
+            label="WIDTH"
+            value={m.imager.width}
+            min={0.5}
+            max={1.5}
+            step={0.02}
+            defaultValue={1}
+            onChange={(v) => actions.setMaster({ imager: { ...m.imager, width: v } })}
+            format={(v) => `×${v.toFixed(2)}`}
+            color="#38bdf8"
+          />
+          <Knob
+            label="BASS MONO"
+            value={m.imager.bassMonoHz}
+            min={0}
+            max={200}
+            step={5}
+            defaultValue={110}
+            onChange={(v) => actions.setMaster({ imager: { ...m.imager, bassMonoHz: v } })}
+            format={(v) => (v < 20 ? 'OFF' : `${Math.round(v)}Hz`)}
+            color="#38bdf8"
+          />
+        </div>
+      </div>
+
       <div className="fx-group">
         <div className="fx-head">
           <span>마스터 EQ</span>
@@ -246,7 +311,7 @@ export function MasterPanel() {
 
       <div className="fx-group">
         <div className="fx-head">
-          <span>리미터 · {m.targetLufs.toFixed(1)} LUFS</span>
+          <span>리미터 · 목표 {m.targetLufs.toFixed(1)} LUFS</span>
           <Toggle on={m.limiterOn} onChange={(on) => actions.setMaster({ limiterOn: on })} small />
         </div>
         <div className="knob-row">
@@ -264,11 +329,11 @@ export function MasterPanel() {
           <Knob
             label="TARGET"
             value={m.targetLufs}
-            min={-24}
-            max={-8}
+            min={-20}
+            max={-4}
             step={0.5}
             defaultValue={-14}
-            onChange={(v) => actions.setMaster({ targetLufs: v })}
+            onChange={(v) => actions.setTargetLufs(v)}
             format={(v) => `${v.toFixed(1)}`}
             color="#22d3ee"
           />
@@ -276,8 +341,31 @@ export function MasterPanel() {
             <span>현재 게인</span>
             <b>{fmtDb(m.gainDb)} dB</b>
             <span>타깃</span>
-            <b>{m.targetLufs.toFixed(0)} LUFS</b>
+            <b>{m.targetLufs.toFixed(1)} LUFS</b>
           </div>
+        </div>
+        <div className="slider-row lufs-target-row">
+          <span className="slider-label">목표 음압</span>
+          <input
+            type="range"
+            min={-20}
+            max={-4}
+            step={0.5}
+            value={m.targetLufs}
+            data-test="target-lufs"
+            aria-label="목표 음압 LUFS"
+            onChange={(e) => actions.setTargetLufs(Number(e.target.value))}
+          />
+          <span className="slider-value" data-test="target-lufs-value">
+            {m.targetLufs.toFixed(1)} LUFS
+          </span>
+        </div>
+        <div className="lufs-ticks">
+          <span>−20</span>
+          <span>−16</span>
+          <span>−12</span>
+          <span>−8</span>
+          <span>−4</span>
         </div>
       </div>
 
@@ -309,8 +397,9 @@ export function MasterPanel() {
 function MasterMeters() {
   const state = useStudio();
   const targetLufs = state.master.targetLufs;
-  const [meters, setMeters] = useState({ peakDb: -60, rmsDb: -60, lufs: -70 });
+  const [meters, setMeters] = useState({ peakDb: -60, rmsDb: -60, lufs: -70, truePeakDb: -120, shortTermLufs: -70, integratedLufs: -70, stereoWidth: 0, stereoCorr: 1 });
   const [hold, setHold] = useState(-60);
+  const [tpHold, setTpHold] = useState(-120);
   const scopeRef = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
@@ -364,8 +453,18 @@ function MasterMeters() {
   useEffect(() => {
     const id = window.setInterval(() => {
       const m = engine.getMasterMeters();
-      setMeters(m);
+      setMeters({
+        peakDb: m.peakDb,
+        rmsDb: m.rmsDb,
+        lufs: m.lufs,
+        truePeakDb: m.truePeakDb ?? -120,
+        shortTermLufs: m.shortTermLufs ?? -70,
+        integratedLufs: m.integratedLufs ?? -70,
+        stereoWidth: m.stereoWidth ?? 0,
+        stereoCorr: m.stereoCorr ?? 1,
+      });
       setHold((h) => Math.max(m.peakDb, h - 0.5));
+      setTpHold((h) => Math.max(m.truePeakDb ?? -120, h - 0.4));
     }, 60);
     return () => window.clearInterval(id);
   }, []);
@@ -373,10 +472,12 @@ function MasterMeters() {
   const rmsNorm = Math.max(0, Math.min(1, (meters.rmsDb + 60) / 60));
   const lufsNorm = Math.max(0, Math.min(1, (meters.lufs + 40) / 36));
   const targetNorm = Math.max(0, Math.min(1, (targetLufs + 40) / 36));
+  const tpNorm = Math.max(0, Math.min(1, (meters.truePeakDb + 24) / 24));
+  const widthNorm = Math.max(0, Math.min(1, meters.stereoWidth / 1.2));
   return (
     <div className="master-meters">
       <div className="mm-head">
-        <span>MASTER OUT</span>
+        <span>MASTER OUT · STEREO</span>
         <span className="mm-peak">{meters.peakDb > -59 ? `${meters.peakDb.toFixed(1)} dBFS` : '—'}</span>
       </div>
       <canvas ref={scopeRef} className="mm-scope" />
@@ -394,11 +495,26 @@ function MasterMeters() {
           <Meter value={lufsNorm} height={9} color="#a78bfa" warnAt={1.1} />
           <i className="lufs-target" style={{ left: `${targetNorm * 100}%` }} />
         </div>
-        <b className="mm-lufs">{meters.lufs > -69 ? meters.lufs.toFixed(1) : '—'}</b>
+        <b className="mm-lufs" data-test="mm-lufs">{meters.lufs > -69 ? meters.lufs.toFixed(1) : '—'}</b>
+      </div>
+      <div className="mm-row">
+        <span>TRUE PK</span>
+        <Meter value={tpNorm} peak={Math.max(0, Math.min(1, (tpHold + 24) / 24))} height={7} color="#f59e0b" />
+        <b className={`mm-tp ${meters.truePeakDb > -1 ? 'hot' : ''}`} data-test="true-peak">{meters.truePeakDb > -119 ? `${meters.truePeakDb.toFixed(1)}` : '—'}</b>
+      </div>
+      <div className="mm-row">
+        <span>STEREO</span>
+        <Meter value={widthNorm} height={7} color="#22d3ee" />
+        <b className="mm-width" data-test="stereo-width">W {meters.stereoWidth.toFixed(2)} · {meters.stereoCorr.toFixed(2)}</b>
       </div>
       <div className="mm-foot">
-        <span>타깃 {targetLufs.toFixed(0)} LUFS</span>
+        <span>타깃 {targetLufs.toFixed(1)} LUFS</span>
         <span className={meters.lufs > targetLufs + 2 ? 'hot' : ''}>{meters.lufs > targetLufs - 0.8 && meters.lufs < targetLufs + 0.8 ? 'ON TARGET' : 'ADJUST GAIN'}</span>
+      </div>
+      <div className="mm-foot mm-foot2" data-test="mm-loudness">
+        <span>단기 {meters.shortTermLufs > -69 ? meters.shortTermLufs.toFixed(1) : '—'} LUFS</span>
+        <span>통합 {meters.integratedLufs > -69 ? meters.integratedLufs.toFixed(1) : '—'} LUFS</span>
+        <span>TP {meters.truePeakDb > -119 ? `${meters.truePeakDb.toFixed(1)}dBTP` : '—'}</span>
       </div>
     </div>
   );

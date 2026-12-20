@@ -144,6 +144,23 @@ export function ManualPanel() {
           </button>
           <span className="man-hint">재생·WAV 저장에 그대로 반영</span>
         </div>
+        <div className="slider-row">
+          <span className="slider-label">포먼트</span>
+          <input
+            type="range"
+            min={-6}
+            max={6}
+            step={0.5}
+            value={clip.formant ?? 0}
+            data-test="formant"
+            title="Mira Formant — 음 높이(피치)는 그대로 두고 목소리 굵기(공명)만 바꿉니다"
+            onChange={(e) => actions.setClipFormant(clip.id, Number(e.target.value))}
+          />
+          <span className="slider-value">
+            {(clip.formant ?? 0) === 0 ? '원음' : `${(clip.formant ?? 0) > 0 ? '+' : ''}${(clip.formant ?? 0).toFixed(1)} st`}
+          </span>
+        </div>
+        <div className="man-hint">포먼트 · 미세 음정(센트) · 트랜스포즈(반음)를 따로 조절합니다</div>
       </div>
 
       {/* --------------------------------------------------------- segments */}
@@ -227,6 +244,42 @@ export function ManualPanel() {
           </button>
           <span className="man-hint">{state.bpm}BPM · 1/8 = {(30 / state.bpm).toFixed(3)}s</span>
         </div>
+        <div className="man-actions man-timing-row">
+          <button
+            className="mini-btn xs solid"
+            type="button"
+            data-test="timing-align"
+            title="파형이 커지는 시작점(Transient)만 박자선에 맞추고 꼬리와 플로우는 유지합니다"
+            onClick={() => actions.alignTiming(clip.id)}
+          >
+            ⚡ AI 박자 정렬
+          </button>
+          {clip.timingAlign && (
+            <button className="mini-btn xs" type="button" data-test="timing-undo" onClick={() => actions.undoTimingAlign(clip.id)}>
+              ↶ 박자 정렬 되돌리기
+            </button>
+          )}
+          <span className="man-hint" data-test="timing-info">
+            {clip.timingAlign
+              ? `정렬 ${clip.timingAlign.snapped}/${clip.timingAlign.total}개 · ${clip.timingAlign.grid} @ ${clip.timingAlign.bpm}BPM · 꼬리 유지`
+              : '시작점만 박자선에 스냅 · 꼬리 유지'}
+          </span>
+        </div>
+        <div className="man-actions">
+          <button className="mini-btn xs" type="button" data-test="timing-mark-add" onClick={() => actions.addTimingMark(clip.id)} title="재생 헤드 위치에 수동 타이밍 선 추가">
+            ＋ 타이밍 선
+          </button>
+          <button
+            className="mini-btn xs"
+            type="button"
+            data-test="timing-mark-undo"
+            onClick={() => actions.undoLastTimingMark(clip.id)}
+            title="마지막 타이밍 선 삭제"
+          >
+            ↶ 선 되돌리기
+          </button>
+          <span className="man-hint">타이밍 선 {(clip.timingMarks ?? []).length}개ㅂ{clip.timingMarks?.length ? ` · ${clip.timingMarks.map((m) => m.t.toFixed(2)).join(', ')}s` : ''}</span>
+        </div>
         <div className="slider-row">
           <span className="slider-label">속도</span>
           <input
@@ -309,6 +362,25 @@ export function ManualPanel() {
             <span>보컬 {keys.vocal ? `${keys.vocal.key} ${SCALE_LABEL[keys.vocal.scale]}` : '—'}</span>
           </div>
         )}
+        {track.kind === 'vocal' && (
+          <>
+            <div className="row-2">
+              <button
+                className="mini-btn"
+                type="button"
+                data-test="harmony-align-manual"
+                title="화음을 박자선이 아니라 메인 보컬 파형에 교차상관으로 맞춥니다"
+                onClick={() => actions.alignHarmonyToMain(track.id)}
+              >
+                🎯 화음을 메인 보컬 파형에 맞추기
+              </button>
+            </div>
+            <div className="man-hint">
+              화음 정렬 대상 · {clip.alignTo === 'main' ? '메인 보컬 파형' : '박자선(그리드)'}
+              {clip.harmony ? ` · 화음 ${clip.harmony.interval} (평균 ${clip.harmony.meanShiftSemis.toFixed(1)}반음)` : ''}
+            </div>
+          </>
+        )}
       </div>
 
       <ClipStatus clip={clip} />
@@ -341,6 +413,20 @@ function ClipStatus({ clip }: { clip: Clip }) {
       <span>
         <i>배치</i> {state.manual.grid === 'off' ? '자유' : state.manual.grid}
       </span>
+      <span>
+        <i>포먼트</i> {clip.formant ? `${clip.formant > 0 ? '+' : ''}${clip.formant}st` : '원음'}
+      </span>
+      {clip.timingAlign && (
+        <span>
+          <i>박자 정렬</i> {clip.timingAlign.snapped}개 스냅
+        </span>
+      )}
+      {clip.harmony && (
+        <span>
+          <i>화음</i> {clip.alignTo === 'main' ? '메인 파형' : '박자선'} ·{' '}
+          {clip.harmony.meanShiftSemis.toFixed(1)}st
+        </span>
+      )}
     </div>
   );
 }

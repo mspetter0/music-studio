@@ -207,7 +207,7 @@ function LibraryPanel() {
           type="button"
         >
           <b>{state.rendering.running && state.rendering.mode === 'master' ? '렌더링 중…' : '마스터링 WAV 저장'}</b>
-          <em>리미터 · -14 LUFS 포함</em>
+          <em>프리마스터 체인 · {state.master.targetLufs.toFixed(1)} LUFS 포함</em>
         </button>
         <button
           className="render-btn"

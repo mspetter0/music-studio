@@ -3,7 +3,56 @@ import type { MrRemoveStrength, VocalRemoveStats } from './audio/vocalRemover';
 
 export type TrackKind = 'mr' | 'vocal' | 'inst' | 'test';
 
-export interface Clip {
+/** Vocal track role — drives the AI assistant, harmony group chain and backing detection. */
+export type TrackRole = 'main' | 'backing' | 'harmony' | 'rap';
+
+export interface PitchDrawPoint {
+  /** local timeline seconds from the clip start */
+  t: number;
+  /** target MIDI pitch (fractional) */
+  midi: number;
+}
+
+export interface HarmonyInfo {
+  interval: HarmonyInterval;
+  sourceClipId: string;
+  /** diatonic degree shift that produced the track */
+  steps: number;
+  meanShiftSemis: number;
+  voicedRatio: number;
+  createdAt: number;
+}
+
+export interface TimingAlignInfo {
+  grid: string;
+  bpm: number;
+  snapped: number;
+  total: number;
+  shiftsMs: number[];
+  appliedAt: number;
+  originalBufferId: string;
+  originalDuration: number;
+}
+
+export interface TimingMark {
+  id: string;
+  /** local seconds from the clip start */
+  t: number;
+}
+
+/** Stereo-imager / soft-clipper / tone knobs of the premaster chain. */
+export interface SoftClipSettings {
+  on: boolean;
+  driveDb: number; // 0..12 dB pushed into the tanh clipper
+}
+
+export interface ImagerSettings {
+  on: boolean;
+  width: number; // 0..1.5 side gain (1 = untouched)
+  bassMonoHz: number; // 0 = off, 60..200 merges low end to mono
+}
+
+export interface Clip { 
   id: string;
   name: string;
   bufferId: string;
@@ -31,6 +80,23 @@ export interface Clip {
   pitchSegments?: PitchSegment[];
   /** Melodyne-style syllable blobs from the graphic tune editor (local timeline seconds) */
   tuneNotes?: TuneNote[];
+  /** formant shift in semitones ("Mira Formant"): body thickness independent of pitch */
+  formant?: number;
+  /** last tune mode applied to the blobs: 'note' = whole note, 'body' = natural body-only */
+  tuneMode?: 'note' | 'body';
+  /** drawn free-hand pitch line (local seconds → MIDI) — overrides other pitch edits in its range */
+  pitchDraw?: PitchDrawPoint[];
+  /** AI timing quantize record (buffer swap + shifts to undo) */
+  timingAlign?: TimingAlignInfo;
+  /** manually placed timing lines (local seconds) */
+  timingMarks?: TimingMark[];
+  /** stereo doubler render (new buffer) — engine plays this instead of bufferId while on */
+  stereoDouble?: boolean;
+  doubledBufferId?: string;
+  /** artificial harmony metadata */
+  harmony?: HarmonyInfo;
+  /** how a harmony clip is aligned: to the bar grid or to the main vocal waveform */
+  alignTo?: 'grid' | 'main';
 }
 
 /** One detected syllable / note blob in the graphical tune editor. */
@@ -51,6 +117,12 @@ export interface TuneNote {
   curve: TunePoint[];
   /** consonant / breath attack in front of the note, seconds (draws the thin lead-in) */
   lead?: number;
+  /** attack kept untouched (local seconds) — from the note start */
+  bodyStart?: number;
+  /** tail kept untouched (local seconds) — the body ends here */
+  bodyEnd?: number;
+  /** naturalness (body-only tune) strength 0..1 that was applied */
+  bodyAmount?: number;
 }
 
 export interface TunePoint {
@@ -82,11 +154,63 @@ export interface EqSettings {
   high: number;
 }
 
+export type CompType = 'opto' | 'fet';
+
 export interface CompSettings {
   on: boolean;
   threshold: number; // dB -60..0
   ratio: number; // 1..20
   makeup: number; // dB
+  /** OPTO (smooth vocal glue) or FET (fast, punchy rap/vocal comp); undefined = legacy */
+  type?: CompType;
+}
+
+export interface Eq8Band {
+  freq: number; // Hz
+  q: number;
+  gainDb: number; // static gain (negative = cut) -12..+12
+  dynThresholdDb: number; // dynamic threshold dB
+  dynRatio: number; // dynamic ratio
+  dynRangeDb: number; // max extra cut when the band rings (0..12)
+  on: boolean;
+  reason?: string;
+}
+
+export interface Eq8Settings {
+  on: boolean;
+  bands: Eq8Band[]; // 8 bands
+}
+
+export interface DeEsserSettings {
+  on: boolean;
+  freq: number; // Hz 4000..10000
+  threshold: number; // dB -50..-10
+  amount: number; // max reduction dB 0..12
+}
+
+export interface RiderSettings {
+  on: boolean;
+  targetDb: number;
+  strength: number; // 0..1
+  /** gain curve dB per 10 ms computed from the take when applied */
+  curve: number[];
+  rangeDb: number;
+}
+
+export interface CustomSlotSettings {
+  on: boolean;
+  name: string;
+  /** decoded impulse response buffer id (user IR) */
+  irBufferId: string | null;
+  tone: EqSettings;
+  mix: number; // 0..1 wet mix of the IR return
+}
+
+export interface GroupFx {
+  on: boolean;
+  eq: EqSettings;
+  comp: CompSettings;
+  gainDb: number;
 }
 
 export interface GateSettings {
@@ -98,9 +222,13 @@ export interface TrackFx {
   highpass: number; // Hz, 20 = off
   gate: GateSettings;
   eq: EqSettings;
+  eq8: Eq8Settings;
   comp: CompSettings;
+  deEsser: DeEsserSettings;
+  rider: RiderSettings;
   reverb: number; // 0..1 send
   delay: number; // 0..1 send
+  custom: CustomSlotSettings;
 }
 
 export interface Track {
@@ -114,6 +242,8 @@ export interface Track {
   mute: boolean;
   solo: boolean;
   fx: TrackFx;
+  /** vocal role (main / backing / harmony / rap) — defaults to main for the first vocal track */
+  role?: TrackRole;
 }
 
 export type ScaleName = 'major' | 'minor' | 'pentatonic';
@@ -133,6 +263,10 @@ export interface MasterSettings {
   targetLufs: number;
   gainDb: number;
   pitch: PitchSettings;
+  /** pre-limiter soft clipper (fetched as "CLIP" in the premaster chain) */
+  softClip: SoftClipSettings;
+  /** stereo imager after the limiter (width + mono bass) */
+  imager: ImagerSettings;
   /** true = A/B "before" (dry) */
   bypass: boolean;
 }
@@ -161,6 +295,10 @@ export interface GenreTarget {
   vocalGate: number; // dB
   vocalVolume: number;
   mrVolume: number;
+  /** stereo width matched from the reference (1 = untouched) */
+  imagerWidth?: number;
+  /** engage the premaster soft clipper */
+  softClip?: boolean;
 }
 
 /** Loudness / tone measurements of a reference (or of the current mix). */
@@ -173,6 +311,9 @@ export interface RefStats {
   centroidHz: number;
   tiltDb: number;
   duration: number;
+  /** side/mid stereo width (0 = mono) and L/R correlation — from the reference match */
+  stereoWidth?: number;
+  stereoCorr?: number;
 }
 
 export interface GenrePreset {
@@ -309,7 +450,7 @@ export interface StudioState {
   pitchInfo: PitchInfo;
   externalBusy: boolean;
   lyrics: LyricsState;
-  view: 'studio' | 'cover';
+  view: 'studio' | 'cover' | 'hub';
   mobileTab: MobileTab;
   col4Tab: 'files' | 'lyrics';
   cover: CoverSettings;
@@ -320,9 +461,157 @@ export interface StudioState {
   tune: TuneEditorState;
   mr: MrSearchState;
   vocalRemove: VocalRemoveState;
+  mrAnalysis: MrAnalysis;
+  grid: GridState;
+  diagnostics: Record<string, ClipDiagnostic>;
+  assistant: AssistantState;
+  groupFx: GroupFx;
+  harmony: HarmonyResultInfo | null;
+  projects: ProjectMeta[];
+  currentProjectId: string;
+  currentProjectName: string;
 }
 
 export type MobileTab = 'sources' | 'mix' | 'lyrics' | 'cover';
+
+export type HarmonyInterval =
+  | 'third-above'
+  | 'third-below'
+  | 'fourth-above'
+  | 'fifth-above'
+  | 'fifth-below'
+  | 'sixth-above'
+  | 'octave-above'
+  | 'octave-below';
+
+/* ------------------------------------------- MR auto analysis & grid */
+
+export interface MrAnalysis {
+  status: 'idle' | 'analyzing' | 'done' | 'error';
+  clipId: string | null;
+  name: string;
+  bpm: number | null;
+  bpmConfidence: number;
+  key: string | null;
+  scale: 'major' | 'minor' | null;
+  keyConfidence: number;
+  at: number | null;
+}
+
+export type GridDivision = '1/4' | '1/8' | '1/16';
+
+export interface GridState {
+  on: boolean;
+  division: GridDivision;
+  /** slow-song 2× grid: double the displayed beat lines and metronome tempo */
+  double: boolean;
+}
+
+/* ------------------------------------------- project hub & diagnostics */
+
+export interface ProjectMeta {
+  id: string;
+  name: string;
+  createdAt: number;
+  updatedAt: number;
+  tracks: number;
+  clips: number;
+  bpm: number;
+  key: string;
+  scale: ScaleName;
+}
+
+export interface ClipDiagnostic {
+  peakDb: number;
+  rmsDb: number;
+  clippedSamples: number;
+  clippedRuns: number;
+  lowLevel: boolean;
+  durationSec: number;
+}
+
+/* ------------------------------------------- AI assistant & chain */
+
+export type AssistantStyle = 'ballad' | 'pop' | 'rap' | 'rock' | 'rnb' | 'indie';
+
+export interface AssistantEditable {
+  key: string;
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  unit: string;
+}
+
+export interface AssistantStep {
+  id: string;
+  trackId: string | null;
+  target: 'track' | 'group' | 'master';
+  plugin: 'rider' | 'eq8' | 'comp' | 'deEsser' | 'reverb' | 'delay' | 'group' | 'master' | 'doubler';
+  label: string;
+  before: string;
+  after: string;
+  reason: string;
+  enabled: boolean;
+  /** numeric values written into the chain (also what the history rows edit) */
+  values: Record<string, number>;
+  editable: AssistantEditable[];
+}
+
+export interface AssistantProposal {
+  id: string;
+  createdAt: number;
+  role: TrackRole;
+  style: AssistantStyle;
+  trackId: string;
+  trackName: string;
+  alreadyCompressed: boolean;
+  compressedHint: string;
+  summary: string[];
+  notes: string[];
+  steps: AssistantStep[];
+}
+
+export interface AssistantHistoryEntry {
+  id: string;
+  trackId: string | null;
+  target: 'track' | 'group' | 'master';
+  plugin: AssistantStep['plugin'];
+  label: string;
+  trackName: string;
+  active: boolean;
+  values: Record<string, number>;
+  editable: AssistantEditable[];
+  appliedAt: number;
+  style: AssistantStyle;
+  role: TrackRole;
+}
+
+export interface AssistantState {
+  /** tab is open & selections */
+  trackId: string | null;
+  role: TrackRole;
+  style: AssistantStyle;
+  busy: boolean;
+  step: string;
+  draft: AssistantProposal | null;
+  history: AssistantHistoryEntry[];
+  appliedCount: number;
+  lastMessage: string;
+}
+
+export interface HarmonyResultInfo {
+  at: number;
+  interval: HarmonyInterval;
+  label: string;
+  trackId: string;
+  clipId: string;
+  meanShiftSemis: number;
+  voicedRatio: number;
+  formantSemis: number;
+}
+
 
 /* --------------------------------------------------- karaoke MR search */
 
@@ -417,7 +706,7 @@ export interface VocalRemoveState {
 }
 
 /** Column 3 tab: automatic genre/reference help vs. manual pitch/beat/key tuning. */
-export type MixTab = 'auto' | 'manual';
+export type MixTab = 'auto' | 'assistant' | 'manual';
 
 export type GridValue = 'off' | '1/4' | '1/8' | '1/16';
 
@@ -537,10 +826,21 @@ export interface EngineProject {
   master: MasterSettings;
   metronome: boolean;
   metronomeVolume: number;
+  /** optional backing vocal group chain (harmony · backing · chorus) */
+  groupFx?: GroupFx;
 }
 
 export interface MeterData {
   peakDb: number;
   rmsDb: number;
   lufs: number;
+  /** 4× oversampled true peak estimate (dBTP) */
+  truePeakDb?: number;
+  /** ≈ 3 s short-term loudness */
+  shortTermLufs?: number;
+  /** gated integrated loudness of the current playback */
+  integratedLufs?: number;
+  /** side/mid stereo width 0..1.5 and L/R correlation */
+  stereoWidth?: number;
+  stereoCorr?: number;
 }

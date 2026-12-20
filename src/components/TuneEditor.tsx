@@ -5,13 +5,15 @@ import { NOTE_NAMES } from '../audio/analysis';
 import {
   analyzeTune,
   BLOB_PALETTE,
+  bodyRange,
+  bodyTuneNote,
   keyPc,
   midiToLabel,
   perfectTune,
   snapToScale,
   type TuneAnalysis,
 } from '../audio/tune';
-import type { Clip, ScaleName, TuneNote } from '../types';
+import type { Clip, PitchDrawPoint, ScaleName, TuneNote } from '../types';
 
 /* ---------------------------------------------------------------- geometry */
 
@@ -83,6 +85,15 @@ export function TuneEditor() {
   const [keyRoot, setKeyRoot] = useState(state.master.pitch.key);
   const [scale, setScale] = useState<ScaleName>(state.master.pitch.scale);
   const [analysis, setAnalysis] = useState<TuneAnalysis | null>(null);
+  /** 자연스러움(몸통 튠): 어택·테일은 남기고 음이 이어지는 몸통만 스케일 중앙으로 */
+  const [bodyMode, setBodyMode] = useState(true);
+  /** 직접 음정선 그리기 모드 */
+  const [drawMode, setDrawMode] = useState(false);
+  const [drawPts, setDrawPts] = useState<PitchDrawPoint[]>([]);
+  const [undoDepth, setUndoDepth] = useState(0);
+  const drawingRef = useRef(false);
+  const drawStrokeRef = useRef<PitchDrawPoint[]>([]);
+  const undoRef = useRef<{ notes: TuneNote[]; draw: PitchDrawPoint[] }[]>([]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const gridRef = useRef<HTMLDivElement>(null);
@@ -96,6 +107,12 @@ export function TuneEditor() {
   const duration = clip ? Math.max(0.2, clip.clip.duration) : 1;
   const width = Math.round(KEY_W + Math.max(300, duration * pps));
   const height = Math.round(RULER_H + ROWS * rowH);
+
+  const pushUndo = useCallback(() => {
+    undoRef.current.push({ notes: notesRef.current.map((n) => ({ ...n, curve: [...n.curve] })), draw: [...drawPts] });
+    if (undoRef.current.length > 24) undoRef.current.shift();
+    setUndoDepth(undoRef.current.length);
+  }, [drawPts]);
 
   const xOf = useCallback((t: number) => KEY_W + t * pps, [pps]);
   const yOf = useCallback((midi: number) => RULER_H + (MIDI_HIGH - midi + 0.5) * rowH, [rowH]);
@@ -116,6 +133,9 @@ export function TuneEditor() {
     }
     const cacheKey = `${clip.clip.bufferId}|${clip.clip.speed ?? 1}`;
     const saved = clip.clip.tuneNotes;
+    setDrawPts(clip.clip.pitchDraw ? [...clip.clip.pitchDraw] : []);
+    undoRef.current = [];
+    setUndoDepth(0);
     if (saved && saved.length) {
       setNotes(saved.map((n) => ({ ...n, curve: [...n.curve] })));
       setMessage(`저장된 튠 편집을 불러왔습니다 · 음절 ${saved.length}개`);
@@ -125,10 +145,11 @@ export function TuneEditor() {
     }
     const cached = analysisCache.get(cacheKey);
     if (cached) {
-      setNotes(cached.notes.map((n) => ({ ...n, curve: [...n.curve] })));
+      const use = cached.notes.map((n) => ({ ...n, curve: [...n.curve] }));
+      setNotes(use);
       setAnalysis(cached);
       actions.setTuneStatus('ready');
-      setMessage(`음절 ${cached.notes.length}개를 분석했습니다 · 원음 흔들림 평균 ±${cached.meanAbsCents.toFixed(0)}¢`);
+      setMessage(`음절 ${use.length}개 · 분석 완료 · 원음 흔들림 평균 ±${cached.meanAbsCents.toFixed(0)}¢`);
       return;
     }
     actions.setTuneStatus('analyzing', '오디오를 읽고 음절을 나누는 중…');
@@ -364,6 +385,36 @@ export function TuneEditor() {
       roundRect(ctx, x1 + 1.5, top + 1, w - 3, Math.max(1.5, bh * 0.24), Math.min(3, bh / 3));
       ctx.fill();
 
+      // 자연스러움(몸통 튠): 어택·테일 구간은 보존(어둡게)되고 가운데 몸통만 음정 이동 대상
+      const hasBody = typeof n.bodyStart === 'number' && typeof n.bodyEnd === 'number' && (n.bodyEnd as number) - (n.bodyStart as number) >= 0.03;
+      if (hasBody) {
+        const bx1 = xOf(n.bodyStart as number);
+        const bx2 = xOf(n.bodyEnd as number);
+        if (bodyMode) {
+          ctx.fillStyle = 'rgba(8,12,17,0.46)';
+          ctx.fillRect(x1 + 0.5, top + 0.5, Math.max(0, bx1 - x1 - 0.5), bh - 1);
+          ctx.fillRect(bx2, top + 0.5, Math.max(0, x2 - bx2 - 0.5), bh - 1);
+        }
+        ctx.save();
+        ctx.setLineDash([2, 2]);
+        ctx.strokeStyle = bodyMode ? 'rgba(255,255,255,0.8)' : 'rgba(255,255,255,0.25)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(Math.round(bx1) + 0.5, top);
+        ctx.lineTo(Math.round(bx1) + 0.5, top + bh);
+        ctx.moveTo(Math.round(bx2) + 0.5, top);
+        ctx.lineTo(Math.round(bx2) + 0.5, top + bh);
+        ctx.stroke();
+        ctx.restore();
+        if (bodyMode && w > 64 && bh >= 12) {
+          ctx.fillStyle = 'rgba(10,15,20,0.85)';
+          ctx.font = '7px ui-monospace, monospace';
+          ctx.textBaseline = 'top';
+          if (bx1 - x1 > 16) ctx.fillText('어택', x1 + 3, top + 2);
+          if (x2 - bx2 > 16) ctx.fillText('테일', bx2 + 3, top + 2);
+        }
+      }
+
       if (w > 30 && rowH >= 13) {
         ctx.fillStyle = paletteInk(n.color);
         ctx.font = `600 ${Math.min(9, bh - 3)}px ui-monospace, monospace`;
@@ -409,11 +460,40 @@ export function TuneEditor() {
       }
     }
 
+    /* direct pitch draw line: 마우스로 그린 음정선을 분홍선으로 표시 (그 구간은 그린 대로 소리가 따라감) */
+    const drawLine = drawPts.length >= 2 ? drawPts : [];
+    if (drawLine.length >= 2) {
+      ctx.save();
+      ctx.beginPath();
+      drawLine.forEach((p, i) => {
+        const x = xOf(p.t);
+        const y = yOf(p.midi);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+      ctx.lineWidth = 4;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.stroke();
+      ctx.strokeStyle = '#f472b6';
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+      for (let i = 0; i < drawLine.length; i += Math.max(1, Math.floor(drawLine.length / 14))) {
+        const p = drawLine[i];
+        ctx.beginPath();
+        ctx.arc(xOf(p.t), yOf(p.midi), 2.2, 0, Math.PI * 2);
+        ctx.fillStyle = '#fbcfe8';
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
     /* playhead area shading of the selected clip is not needed; keep the canvas clean */
     ctx.fillStyle = 'rgba(226,238,250,0.35)';
     ctx.font = '8px ui-monospace, monospace';
     ctx.fillText(`${midiToLabel(MIDI_HIGH)} ↑`, KEY_W + 6, height - 8);
-  }, [notes, selectedId, hoverId, pps, rowH, width, height, xOf, yOf, clip, speed, state.bpm, state.beatsPerBar]);
+  }, [notes, selectedId, hoverId, pps, rowH, width, height, xOf, yOf, clip, speed, state.bpm, state.beatsPerBar, bodyMode, drawPts]);
 
   useEffect(() => {
     drawBase();
@@ -492,10 +572,28 @@ export function TuneEditor() {
     return { x: e.clientX - rect.left, y: e.clientY - rect.top };
   };
 
+  const toDrawPoint = (x: number, y: number): PitchDrawPoint => {
+    const t = clamp(Math.round(((x - KEY_W) / pps) * 1000) / 1000, 0, duration);
+    const midi = clamp(Math.round((MIDI_HIGH + 0.5 - (y - RULER_H) / rowH) * 100) / 100, MIDI_LOW - 1, MIDI_HIGH + 1);
+    return { t, midi };
+  };
+
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!clip) return;
     const { x, y } = localPoint(e);
     if (x < KEY_W) return;
+    if (drawMode) {
+      // ✏️ 직접 음정선 그리기: 마우스를 그리는 대로 소리가 그 음정선을 따라갑니다
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      pushUndo();
+      setSelectedId(null);
+      const p = toDrawPoint(x, y);
+      drawStrokeRef.current = [p];
+      drawingRef.current = true;
+      setDrawPts([p]);
+      setMessage(`음정선 그리는 중 · ${p.t.toFixed(2)}s → ${midiToLabel(p.midi)}`);
+      return;
+    }
     const hit = hitTest(x, y);
     if (!hit) {
       setSelectedId(null);
@@ -503,6 +601,7 @@ export function TuneEditor() {
       return;
     }
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    pushUndo();
     const dxL = Math.abs(x - xOf(hit.start));
     const dxR = Math.abs(x - xOf(hit.end));
     const mode: DragMode = Math.min(dxL, dxR) <= EDGE_PX ? (dxL <= dxR ? 'resize-l' : 'resize-r') : 'move';
@@ -513,6 +612,18 @@ export function TuneEditor() {
 
   const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const { x, y } = localPoint(e);
+    if (drawingRef.current) {
+      const p = toDrawPoint(x, y);
+      const stroke = drawStrokeRef.current;
+      const last = stroke[stroke.length - 1];
+      if (!last || Math.abs(p.t - last.t) >= 0.012 || Math.abs(p.midi - last.midi) >= 0.08) {
+        stroke.push(p);
+        setDrawPts([...stroke]);
+        setTip({ x: x + 14, y: y - 12, text: `음정선 ${p.t.toFixed(2)}s → ${midiToLabel(p.midi)}` });
+        setMessage(`음정선 그리는 중 · ${p.t.toFixed(2)}s → ${midiToLabel(p.midi)}`);
+      }
+      return;
+    }
     if (!drag) {
       if (x < KEY_W) {
         setHoverId(null);
@@ -557,6 +668,21 @@ export function TuneEditor() {
   };
 
   const finishDrag = () => {
+    if (drawingRef.current) {
+      drawingRef.current = false;
+      setTip(null);
+      const stroke = drawStrokeRef.current;
+      drawStrokeRef.current = [];
+      if (clip && stroke.length >= 2) {
+        actions.setClipPitchDraw(clip.clip.id, stroke);
+        setMessage(`음정선 저장 · ${stroke.length}점 · ${stroke[0].t.toFixed(2)}–${stroke[stroke.length - 1].t.toFixed(2)}s 구간은 그린 음정으로 재생됩니다`);
+        actions.toast(`음정선을 그렸습니다 · ${stroke.length}점 (그 구간은 그린 대로 소리가 따라갑니다)`, 'ok');
+      } else if (clip) {
+        setDrawPts(clip.clip.pitchDraw ? [...clip.clip.pitchDraw] : []);
+        setMessage('음정선은 두 점 이상 그어 주세요');
+      }
+      return;
+    }
     if (!drag) return;
     setDrag(null);
     setTip(null);
@@ -564,10 +690,11 @@ export function TuneEditor() {
   };
 
   const onDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!clip) return;
+    if (!clip || drawMode) return;
     const { x, y } = localPoint(e);
     const hit = hitTest(x, y);
     if (!hit) return;
+    pushUndo();
     const snapped = perfectTune(hit);
     const before = hit.midi + (hit.semis * 100 + hit.cents) / 100;
     const next = notesRef.current.map((n) => (n.id === hit.id ? { ...n, ...snapped } : n));
@@ -580,29 +707,96 @@ export function TuneEditor() {
 
   /* ------------------------------------------------------------- commands */
 
+  /** 전체 정음 스냅: 기본은 자연스러움(몸통 튠) — 어택·테일은 그대로 두고 몸통만 스케일 중앙으로. */
   const autoTuneAll = () => {
     if (!clip) return;
+    pushUndo();
     const pc = keyPc(keyRoot);
-    const next = notesRef.current.map((n) => ({ ...n, ...snapToScale(n, pc, scale) }));
+    const next = bodyMode
+      ? notesRef.current.map((n) => ({ ...n, ...bodyTuneNote(n, pc, scale, 1) }))
+      : notesRef.current.map((n) => ({ ...n, ...snapToScale(n, pc, scale), bodyAmount: undefined }));
     setNotes(next);
     actions.setTuneNotes(clip.clip.id, next);
+    actions.setClipProps(clip.track.id, clip.clip.id, { tuneMode: bodyMode ? 'body' : 'note' });
     actions.setTuneStatus('ready');
     const label = `${keyRoot} ${scale === 'major' ? '장조' : scale === 'minor' ? '단조' : '펜타토닉'}`;
-    setMessage(`${next.length}개 음절을 ${label} 스케일 정음으로 맞췄습니다`);
-    actions.toast(`${label} 스케일로 전체 튠 완료 · 재생하면 바로 반영됩니다`, 'ok');
+    setMessage(
+      bodyMode
+        ? `${next.length}개 음절의 몸통만 ${label} 스케일 정음으로 맞췄습니다 · 어택·테일 보존`
+        : `${next.length}개 음절을 ${label} 스케일 정음으로 맞췄습니다 (전체 튠)`,
+    );
+    actions.toast(
+      bodyMode
+        ? `${label} 자연스러움(몸통) 튠 완료 · 말의 시작과 끝처리는 그대로 둡니다`
+        : `${label} 스케일로 전체 튠 완료 · 재생하면 바로 반영됩니다`,
+      'ok',
+    );
   };
 
   const resetAll = () => {
     if (!clip) return;
-    const next = notesRef.current.map((n) => ({ ...n, semis: 0, cents: 0 }));
+    pushUndo();
+    const next = notesRef.current.map((n) => ({ ...n, semis: 0, cents: 0, bodyAmount: undefined }));
     setNotes(next);
     actions.setTuneNotes(clip.clip.id, next);
     setMessage('모든 음절을 원래 피치로 되돌렸습니다');
     actions.toast('튠을 초기화했습니다 · 원래 보컬 피치로 재생됩니다', 'info');
   };
 
+  /** 선택 구간 되돌리기: 선택한 음절의 음정 이동을 취소하고 그 구간의 그린 음정선도 지웁니다. */
+  const revertSelected = () => {
+    if (!clip || !selectedId) return;
+    const target = notesRef.current.find((n) => n.id === selectedId);
+    if (!target) return;
+    pushUndo();
+    const next = notesRef.current.map((n) => (n.id === selectedId ? { ...n, semis: 0, cents: 0, bodyAmount: undefined } : n));
+    const nextDraw = drawPts.filter((p) => p.t < target.start || p.t > target.end);
+    setNotes(next);
+    setDrawPts(nextDraw);
+    actions.setTuneNotes(clip.clip.id, next);
+    actions.setClipPitchDraw(clip.clip.id, nextDraw.length >= 2 ? nextDraw : null);
+    setMessage(`${midiToLabel(target.midi)} 음절을 원음으로 되돌렸습니다 · 그 구간 그린 선도 삭제`);
+  };
+
+  const clearDraw = () => {
+    if (!clip) return;
+    pushUndo();
+    setDrawPts([]);
+    actions.setClipPitchDraw(clip.clip.id, null);
+    setMessage('그린 음정선을 지웠습니다 · 원래 튠 설정으로 재생됩니다');
+  };
+
+  /** 선택 구간 되돌리기 · 마지막 편집 되돌리기 (undo stack) */
+  const undoLast = () => {
+    if (!clip) return;
+    const snap = undoRef.current.pop();
+    setUndoDepth(undoRef.current.length);
+    if (!snap) {
+      setMessage('되돌릴 작업이 없습니다');
+      return;
+    }
+    setNotes(snap.notes.map((n) => ({ ...n, curve: [...n.curve] })));
+    setDrawPts(snap.draw);
+    actions.setTuneNotes(clip.clip.id, snap.notes);
+    actions.setClipPitchDraw(clip.clip.id, snap.draw.length >= 2 ? snap.draw : null);
+    setMessage('마지막 튠 편집을 되돌렸습니다');
+  };
+
   const zoomX = (factor: number) => setPps((p) => clamp(Math.round(p * factor), PPS_MIN, PPS_MAX));
   const zoomY = (delta: number) => setRowH((r) => clamp(r + delta, ROW_MIN, ROW_MAX));
+
+  const nudgeFormant = (delta: number) => {
+    if (!clip) return;
+    actions.setClipFormant(clip.clip.id, (clip.clip.formant ?? 0) + delta);
+  };
+  const nudgeTranspose = (delta: number) => {
+    if (!clip) return;
+    actions.setClipTune(clip.clip.id, { pitchSemis: (clip.clip.pitchSemis ?? 0) + delta });
+  };
+  const nudgeFine = (delta: number) => {
+    if (!clip) return;
+    actions.setClipTune(clip.clip.id, { pitchCents: (clip.clip.pitchCents ?? 0) + delta });
+  };
 
   /* metrics for the status bar + automated tests */
   const driftBefore = analysis ? analysis.meanAbsCents : null;
@@ -632,8 +826,18 @@ export function TuneEditor() {
       rulerH: RULER_H,
       driftBefore,
       driftAfter,
+      bodyMode,
+      drawMode,
+      undoDepth,
+      formant: clip?.clip.formant ?? 0,
+      transpose: clip?.clip.pitchSemis ?? 0,
+      fineCents: clip?.clip.pitchCents ?? 0,
+      tuneMode: clip?.clip.tuneMode ?? null,
+      pitchDrawCount: drawPts.length,
+      pitchDraw: drawPts.map((p) => ({ ...p })),
       notes: notes.map((n) => {
         const shown = n.midi + (n.semis * 100 + n.cents) / 100;
+        const body = bodyRange(n);
         return {
           id: n.id,
           start: n.start,
@@ -646,10 +850,14 @@ export function TuneEditor() {
           y: yOf(shown),
           w: xOf(n.end) - xOf(n.start),
           label: midiToLabel(shown),
+          bodyStart: body.start,
+          bodyEnd: body.end,
+          body: body.hasBody,
+          bodyAmount: n.bodyAmount ?? null,
         };
       }),
     };
-  }, [tune.open, clip, notes, pps, rowH, width, height, driftBefore, driftAfter, xOf, yOf, duration]);
+  }, [tune.open, clip, notes, pps, rowH, width, height, driftBefore, driftAfter, xOf, yOf, duration, bodyMode, drawMode, undoDepth, drawPts]);
 
   if (!tune.open) return null;
 
@@ -766,7 +974,88 @@ export function TuneEditor() {
           >
             {state.isPlaying ? '⏸ 정지' : '▶ 재생'}
           </button>
-          <span className="tune-hint">블록 드래그 · 더블클릭 정음 · 양 끝 길이 · Space 재생</span>
+          <span className="tune-hint">
+            {drawMode
+              ? '✏️ 그리기 모드 — 피아노 롤을 눌러 끌면 그 음정선을 소리가 따라갑니다'
+              : '블록 드래그 · 더블클릭 정음 · 양 끝 길이 · 어택/테일은 어두운 구간(보존)'}
+          </span>
+        </div>
+
+        <div className="tune-toolbar tune-toolbar2">
+          <button
+            className={`tune-btn ${bodyMode ? 'primary' : ''}`}
+            type="button"
+            data-test="tune-body-mode"
+            title="말의 시작(어택)·끝처리(테일)는 그대로 두고 음이 이어지는 몸통만 스케일 음 가운데로 정렬"
+            onClick={() => setBodyMode((v) => !v)}
+          >
+            🧍 자연스러움(몸통 튠) {bodyMode ? 'ON' : 'OFF'}
+          </button>
+          <button
+            className={`tune-btn ${drawMode ? 'primary' : ''}`}
+            type="button"
+            data-test="tune-draw-mode"
+            title="음정선을 마우스로 그리는 대로 소리가 따라갑니다"
+            onClick={() => {
+              setDrawMode((v) => !v);
+              setDrag(null);
+              drawingRef.current = false;
+            }}
+          >
+            ✏️ 음정선 그리기 {drawMode ? 'ON' : 'OFF'}
+          </button>
+          <button className="tune-btn" type="button" data-test="tune-undo" onClick={undoLast} disabled={undoDepth === 0} title="마지막 튠 편집 되돌리기">
+            ↶ 되돌리기{undoDepth > 0 ? ` (${undoDepth})` : ''}
+          </button>
+          <button
+            className="tune-btn"
+            type="button"
+            data-test="tune-revert-selected"
+            onClick={revertSelected}
+            disabled={!selectedId}
+            title="선택한 음절만 원음으로 되돌리고 그 구간의 그린 음정선도 삭제"
+          >
+            ↩ 선택 되돌리기
+          </button>
+          <button className="tune-btn" type="button" data-test="tune-draw-clear" onClick={clearDraw} disabled={drawPts.length < 2} title="그린 음정선 전체 삭제">
+            🧽 음정선 지우기{drawPts.length >= 2 ? ` (${drawPts.length}점)` : ''}
+          </button>
+          <div className="tune-trim-row">
+            <span className="tune-scale-label">포먼트</span>
+            <button className="tune-btn tiny" type="button" data-test="tune-formant-dec" onClick={() => nudgeFormant(-0.5)}>
+              −
+            </button>
+            <span className="tune-zoom-val" data-test="tune-formant-value">
+              {(clip.clip.formant ?? 0) === 0 ? '원음' : `${(clip.clip.formant ?? 0) > 0 ? '+' : ''}${(clip.clip.formant ?? 0).toFixed(1)}st`}
+            </span>
+            <button className="tune-btn tiny" type="button" data-test="tune-formant-inc" onClick={() => nudgeFormant(0.5)}>
+              +
+            </button>
+            <span className="tune-zoom-sep">/</span>
+            <span className="tune-scale-label">트랜스포즈</span>
+            <button className="tune-btn tiny" type="button" data-test="tune-transpose-dec" onClick={() => nudgeTranspose(-1)}>
+              −
+            </button>
+            <span className="tune-zoom-val" data-test="tune-transpose-value">
+              {(clip.clip.pitchSemis ?? 0) > 0 ? '+' : ''}
+              {clip.clip.pitchSemis ?? 0}st
+            </span>
+            <button className="tune-btn tiny" type="button" data-test="tune-transpose-inc" onClick={() => nudgeTranspose(1)}>
+              +
+            </button>
+            <span className="tune-zoom-sep">/</span>
+            <span className="tune-scale-label">파인튠</span>
+            <button className="tune-btn tiny" type="button" data-test="tune-fine-dec" onClick={() => nudgeFine(-5)}>
+              −
+            </button>
+            <span className="tune-zoom-val" data-test="tune-fine-value">
+              {(clip.clip.pitchCents ?? 0) > 0 ? '+' : ''}
+              {clip.clip.pitchCents ?? 0}¢
+            </span>
+            <button className="tune-btn tiny" type="button" data-test="tune-fine-inc" onClick={() => nudgeFine(5)}>
+              +
+            </button>
+          </div>
         </div>
 
         <div className="tune-stage">
@@ -781,7 +1070,9 @@ export function TuneEditor() {
               onPointerUp={finishDrag}
               onPointerCancel={finishDrag}
               onDoubleClick={onDoubleClick}
-              onPointerLeave={() => !drag && setHoverId(null)}
+              onPointerLeave={() => {
+                if (!drag && !drawingRef.current) setHoverId(null);
+              }}
             >
               <canvas ref={baseRef} className="tune-canvas base" style={{ width, height }} />
               <canvas ref={overlayRef} className="tune-canvas overlay" style={{ width, height }} />
@@ -815,12 +1106,16 @@ export function TuneEditor() {
           <span className="tune-chip dim" data-test="tune-scale-label">
             {keyRoot} {scale === 'major' ? '장조' : scale === 'minor' ? '단조' : '펜타토닉'}
           </span>
+          <span className="tune-chip dim" data-test="tune-mode-label">
+            {bodyMode ? '몸통 튠 · 어택/테일 보존' : '전체 튠'}{drawPts.length >= 2 ? ` · 그린 선 ${drawPts.length}점` : ''}
+          </span>
           <span className="tune-message" data-test="tune-message">
             {message}
           </span>
           <span className="tune-legend">
             <i style={{ background: BLOB_PALETTE[0].fill }} /> 음절 블록
             <i className="line" /> 실제 피치 커브
+            <i style={{ background: '#f472b6' }} /> 그린 음정선
           </span>
         </footer>
       </div>

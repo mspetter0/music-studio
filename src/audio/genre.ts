@@ -10,6 +10,7 @@
  *   profile from the genre character plus keyword rules, then matched the same way.
  */
 import { measureLevels, measureLufs, spectrumStats } from './analysis';
+import { measureStereoStats, pcmFromAudioBuffer } from './dsp';
 import type { GenreKey, GenrePreset, GenreTarget, RefStats } from '../types';
 
 const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
@@ -198,11 +199,12 @@ function cloneTarget(t: GenreTarget): GenreTarget {
 
 /* ------------------------------------------------------------ measurements */
 
-/** Band balance (energy shares), BS.1770 loudness and crest factor of a buffer. */
+/** Band balance (energy shares), BS.1770 loudness, crest factor and stereo width of a buffer. */
 export function analyzeReference(buffer: AudioBuffer): RefStats {
   const spec = spectrumStats(buffer);
   const lufs = measureLufs(buffer);
   const levels = measureLevels(buffer);
+  const st = measureStereoStats(pcmFromAudioBuffer(buffer));
   return {
     lowShare: spec.low,
     midShare: spec.mid,
@@ -212,6 +214,8 @@ export function analyzeReference(buffer: AudioBuffer): RefStats {
     centroidHz: spec.centroidHz,
     tiltDb: spec.tiltDb,
     duration: buffer.duration,
+    stereoWidth: Math.round(st.width * 100) / 100,
+    stereoCorr: Math.round(st.correlation * 100) / 100,
   };
 }
 
@@ -377,10 +381,19 @@ export function matchReference(base: GenreTarget, ref: RefStats, mine: RefStats)
   target.vocalDelay = round1(clamp(base.vocalDelay + density * 0.002 + (ref.midShare - mine.midShare) * 0.08, 0.02, 0.4));
   target.pitchStrength = Math.round(clamp(base.pitchStrength, 20, 95));
 
+  // stereo width: side/mid energy of the reference matched with the imager (width ×0.8–1.3)
+  const refW = ref.stereoWidth ?? mine.stereoWidth ?? 0;
+  const mineW = mine.stereoWidth ?? 0;
+  const widthDelta = refW - mineW;
+  target.imagerWidth = round1(clamp(1 + widthDelta * 1.8, 0.8, 1.3) * 100) / 100;
+  // loud targets (denser masters) engage the premaster soft clipper
+  target.softClip = target.targetLufs > -13.5;
+
   const notes = [
     `레퍼런스 밸런스: 저역 ${fmtDb(lowDb)}dB · 중역 ${fmtDb(midDb)}dB · 고역 ${fmtDb(highDb)}dB 보정`,
     `다이내믹스: 크레스트 ${ref.crestDb.toFixed(1)}dB (내 믹스 ${mine.crestDb.toFixed(1)}dB) → 컴프 ${target.comp.threshold}dB / ${target.comp.ratio}:1`,
     `라우드니스: ${mine.lufs.toFixed(1)} → ${target.targetLufs.toFixed(1)} LUFS · 게인 ${fmtDb(gainDb)}dB · 실링 ${target.ceilingDb.toFixed(1)}dBFS`,
+    `스테레오 폭: 레퍼런스 ${refW.toFixed(2)} (L/R 상관 ${(ref.stereoCorr ?? 0).toFixed(2)}) · 내 믹스 ${mineW.toFixed(2)} → 이미저 ×${(target.imagerWidth ?? 1).toFixed(2)}${target.softClip ? ' · 소프트 클리퍼 ON' : ''}`,
     `보컬: EQ 저 ${fmtDb(target.vocalEq.low)} / 중 ${fmtDb(target.vocalEq.mid)} / 고 ${fmtDb(target.vocalEq.high)}dB · 리버브 ${Math.round(target.vocalReverb * 100)}% · 딜레이 ${Math.round(target.vocalDelay * 100)}% · 음정 ${target.pitchStrength}%`,
   ];
   return { target, lowDb, midDb, highDb, gainDb, crestDb: ref.crestDb, notes };

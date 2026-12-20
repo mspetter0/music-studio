@@ -178,6 +178,13 @@ export function analyzeTune(buffer: AudioBuffer, speed = 1): TuneAnalysis {
     const last = seg[seg.length - 1];
     const start = Math.max(0, first.t - 0.012) / ratio;
     const end = Math.min(buffer.duration, last.t + FRAME_WIN) / ratio;
+    const dur = Math.max(0.06, end - start);
+    // Natural body tune: the attack (word start / consonant bend) and the tail (release into the
+    // next syllable) carry the expression, so only the sustained body in the middle is tunable.
+    const attack = Math.min(0.085, dur * 0.28);
+    const tail = Math.min(0.12, dur * 0.3);
+    const bodyStart = Math.round((start + attack) * 1000) / 1000;
+    const bodyEnd = Math.round(Math.max(bodyStart + 0.04, end - tail) * 1000) / 1000;
     const curve: TunePoint[] = seg.map((p) => ({
       t: p.t / ratio,
       // one octave-glitch frame must not draw a spike down the canvas
@@ -192,6 +199,8 @@ export function analyzeTune(buffer: AudioBuffer, speed = 1): TuneAnalysis {
       cents: 0,
       color: (index * 3 + Math.floor(med / 12)) % BLOB_PALETTE.length,
       curve,
+      bodyStart,
+      bodyEnd,
     };
   });
 
@@ -259,6 +268,40 @@ function nearestScaleMidi(midi: number, keyPc: number, scale: ScaleName): number
 export function keyPc(key: string): number {
   const i = NOTE_NAMES.indexOf(key);
   return i < 0 ? 0 : i;
+}
+
+/** Body range (local seconds) — older notes without body fields use the whole note. */
+export function bodyRange(note: TuneNote): { start: number; end: number; hasBody: boolean } {
+  const hasBody = typeof note.bodyStart === 'number' && typeof note.bodyEnd === 'number' && note.bodyEnd - note.bodyStart >= 0.03;
+  if (!hasBody) return { start: note.start, end: note.end, hasBody: false };
+  return { start: note.bodyStart as number, end: note.bodyEnd as number, hasBody: true };
+}
+
+/**
+ * 자연스러움(몸통 튠): move only the sustained body of the syllable onto the nearest scale
+ * pitch, by `strength` (0..1) of the measured deviation. Attack & tail are left untouched —
+ * the engine applies this offset only inside [bodyStart, bodyEnd].
+ */
+export function bodyTuneNote(
+  note: TuneNote,
+  keyPcValue: number,
+  scale: ScaleName,
+  strength = 1,
+): Pick<TuneNote, 'semis' | 'cents' | 'bodyAmount'> {
+  const target = nearestScaleMidi(note.midi, keyPcValue, scale);
+  const amount = Math.max(0, Math.min(1, strength));
+  const total = Math.round((target - note.midi) * 100 * amount);
+  const semis = Math.trunc(total / 100);
+  return { semis, cents: total - semis * 100, bodyAmount: amount };
+}
+
+/** Median pitch of the frames inside the body only (used for the displayed body target). */
+export function bodyMedianMidi(note: TuneNote): number {
+  const b = bodyRange(note);
+  const vals = note.curve.filter((p) => p.t >= b.start && p.t <= b.end).map((p) => p.midi);
+  if (!vals.length) return note.midi;
+  vals.sort((a, c) => a - c);
+  return vals[vals.length >> 1];
 }
 
 /** Total cents offset a blob currently applies (semis + cents). */

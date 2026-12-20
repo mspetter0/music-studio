@@ -122,6 +122,7 @@ export function SourcesPanel() {
             테스트 오디오
           </button>
         </div>
+        <MrAnalysisCard />
         <div className="asset-list">
           {state.assets.length === 0 && <div className="empty-note">아직 불러온 파일이 없습니다.</div>}
           {state.assets.map((a) => (
@@ -382,6 +383,62 @@ export function SourcesPanel() {
 }
 
 /** 입력 피크 미터 + CLIP 표시. 리미터 앞단을 재므로 "얼마나 뜨거운지"가 그대로 보인다. */
+function MrAnalysisCard() {
+  const state = useStudio();
+  const a = state.mrAnalysis;
+  const scaleKo = a.scale === 'minor' ? '단조' : a.scale === 'major' ? '장조' : '';
+  return (
+    <div className={`mr-analysis ${a.status}`} data-test="mr-analysis">
+      <div className="ma-head">
+        <span>
+          MR 자동 분석 <em>BPM · KEY · SCALE</em>
+        </span>
+        <button
+          className="mini-btn xs"
+          type="button"
+          data-test="mr-analysis-run"
+          title="MR을 다시 분석해 템포·키·스케일을 찾습니다 (업로드하면 자동 실행)"
+          disabled={a.status === 'analyzing'}
+          onClick={() => void actions.runMrAnalysis()}
+        >
+          {a.status === 'analyzing' ? '분석 중…' : '다시 분석'}
+        </button>
+      </div>
+      {a.status === 'done' && (
+        <div className="ma-result" data-test="mr-analysis-result">
+          <div className="ma-cell">
+            <i>TEMPO</i>
+            <b>{a.bpm?.toFixed(1)} BPM</b>
+            <span>신뢰 {Math.round(a.bpmConfidence * 100)}%</span>
+          </div>
+          <div className="ma-cell">
+            <i>KEY</i>
+            <b>
+              {a.key} {scaleKo}
+            </b>
+            <span>신뢰 {Math.round(a.keyConfidence * 100)}%</span>
+          </div>
+          <div className="ma-cell">
+            <i>적용</i>
+            <b>{state.grid.double ? `${state.bpm * 2}BPM · 2×` : `${state.bpm}BPM`}</b>
+            <span>박자선·메트로놈 연동</span>
+          </div>
+          <div className="ma-src" title={a.name}>
+            {a.name}
+          </div>
+        </div>
+      )}
+      {a.status === 'analyzing' && (
+        <div className="ma-busy">
+          <span className="gp-dot" /> 템포(온셋 자기상관) · 키/스케일(크로마 프로필) 분석 중…
+        </div>
+      )}
+      {a.status === 'idle' && <p className="hint-text">MR을 업로드하면 템포(BPM)·키·스케일을 자동으로 분석해 박자선과 보컬 튠 키에 바로 적용합니다.</p>}
+      {a.status === 'error' && <p className="hint-text warn-line">MR 분석에 실패했습니다. 다른 MR로 다시 시도해 보세요.</p>}
+    </div>
+  );
+}
+
 function InputMeter({ active }: { active: boolean }) {
   const [db, setDb] = useState(-120);
   const [peakDb, setPeakDb] = useState(-120);

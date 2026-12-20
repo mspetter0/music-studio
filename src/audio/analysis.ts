@@ -1,5 +1,6 @@
 /** Audio analysis: loudness (LUFS), spectrum, key detection, pitch tracking, pitch-correction curve. */
 import type { ScaleName } from '../types';
+import { detectBpmPcm, detectKeyScalePcm, pcmFromAudioBuffer } from './dsp';
 
 export const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 
@@ -462,4 +463,35 @@ export function noteLabel(freq: number): string {
   if (!freq) return '—';
   const midi = Math.round(69 + 12 * Math.log2(freq / 440));
   return `${NOTE_NAMES[((midi % 12) + 12) % 12]}${Math.floor(midi / 12) - 1}`;
+}
+
+/* -------------------------------------------- MR auto analysis (BPM · Key · Scale) */
+
+export interface MrAnalysisResult {
+  bpm: number;
+  bpmConfidence: number;
+  key: string;
+  scale: 'major' | 'minor';
+  keyConfidence: number;
+  duration: number;
+}
+
+/** Tempo + key/scale of an MR take (autocorrelation onset tempo + Krumhansl chroma key). */
+export function analyzeMr(buffer: AudioBuffer): MrAnalysisResult {
+  const pcm = pcmFromAudioBuffer(buffer);
+  const tempo = detectBpmPcm(pcm);
+  const key = detectKeyScalePcm(pcm);
+  return {
+    bpm: tempo.bpm,
+    bpmConfidence: tempo.confidence,
+    key: key.key,
+    scale: key.scale,
+    keyConfidence: key.confidence,
+    duration: buffer.duration,
+  };
+}
+
+export function detectBpm(buffer: AudioBuffer): { bpm: number; confidence: number } {
+  const r = detectBpmPcm(pcmFromAudioBuffer(buffer));
+  return { bpm: r.bpm, confidence: r.confidence };
 }
