@@ -315,3 +315,474 @@ registerProcessor('pitch-shifter', PitchShifterProcessor);
 registerProcessor('noise-gate', NoiseGateProcessor);
 registerProcessor('record-limiter', RecordLimiterProcessor);
 registerProcessor('record-tap', RecordTapProcessor);
+
+/* ============================================================================
+ * STUDIO 4 — vocal chain & premaster worklets
+ *  - dynamic-eq: 8-band peaking EQ with per-band envelope-following dynamic cut
+ *  - de-esser: split-band sibilance reduction (high band detector, high band gain)
+ *  - gain-curve: applies a dB gain curve (vocal riding — section volume levelling)
+ *  - formant-shifter: STFT cepstral envelope warp (formant shift, pitch untouched)
+ *  - stereo-imager: mid/side width + mono bass (premaster stereo imager)
+ * ========================================================================== */
+
+function bqPeaking(fs, f0, gainDb, q) {
+  const A = Math.pow(10, gainDb / 40);
+  const w0 = (2 * Math.PI) / fs * Math.min(f0, fs * 0.49);
+  const cos = Math.cos(w0);
+  const alpha = Math.sin(w0) / (2 * Math.max(0.05, q));
+  const b0 = 1 + alpha * A;
+  const b1 = -2 * cos;
+  const b2 = 1 - alpha * A;
+  const a0 = 1 + alpha / A;
+  const a1 = -2 * cos;
+  const a2 = 1 - alpha / A;
+  return { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 };
+}
+
+function bqBandPass(fs, f0, q) {
+  const w0 = (2 * Math.PI) / fs * Math.min(f0, fs * 0.49);
+  const cos = Math.cos(w0);
+  const alpha = Math.sin(w0) / (2 * Math.max(0.05, q));
+  const b0 = alpha;
+  const b2 = -alpha;
+  const a0 = 1 + alpha;
+  const a1 = -2 * cos;
+  const a2 = 1 - alpha;
+  return { b0: b0 / a0, b1: 0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 };
+}
+
+function bqHighPass(fs, f0, q) {
+  const w0 = (2 * Math.PI) / fs * Math.min(f0, fs * 0.49);
+  const cos = Math.cos(w0);
+  const alpha = Math.sin(w0) / (2 * q);
+  const b0 = (1 + cos) / 2;
+  const b1 = -(1 + cos);
+  const b2 = (1 + cos) / 2;
+  const a0 = 1 + alpha;
+  const a1 = -2 * cos;
+  const a2 = 1 - alpha;
+  return { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 };
+}
+
+function dbToLin(db) {
+  return Math.pow(10, db / 20);
+}
+
+class DynamicEqProcessor extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    const po = (options && options.processorOptions) || {};
+    this.setBands(po.bands || []);
+    this.port.onmessage = (event) => {
+      const d = event.data || {};
+      if (d.type === 'bands') this.setBands(d.bands || []);
+    };
+  }
+
+  setBands(bands) {
+    this.bands = bands.map((b) => ({
+      ...b,
+      det: bqBandPass(sampleRate, b.freq, b.q || 1.8),
+      env: 0,
+      dz1: 0,
+      dz2: 0,
+      lastGain: 999,
+      bq: null,
+      x1: 0,
+      x2: 0,
+      att: Math.exp(-1 / (0.004 * sampleRate)),
+      rel: Math.exp(-1 / (0.09 * sampleRate)),
+    }));
+  }
+
+  process(inputs, outputs) {
+    const input = inputs[0];
+    const output = outputs[0];
+    if (!input || input.length === 0) {
+      for (let c = 0; c < output.length; c++) output[c].fill(0);
+      return true;
+    }
+    const chCount = Math.min(input.length, output.length);
+    const frames = output[0].length;
+    // copy input to output then process per band on the shared signal
+    for (let c = 0; c < chCount; c++) output[c].set(input[c % input.length]);
+    const active = (this.bands || []).filter((b) => b.on && (Math.abs(b.gainDb) > 0.01 || b.dynRangeDb > 0.01));
+    if (!active.length) return true;
+    for (let bi = 0; bi < active.length; bi++) {
+      const band = active[bi];
+      const knee = 3;
+      for (let c = 0; c < chCount; c++) {
+        const x = output[c];
+        let env = band.env;
+        let dz1 = band.dz1;
+        let dz2 = band.dz2;
+        let bq = band.bq;
+        let lastGain = band.lastGain;
+        let x1 = band.x1;
+        let x2 = band.x2;
+        const det = band.det;
+        for (let i = 0; i < frames; i++) {
+          const v = x[i];
+          const d = det.b0 * v + dz1;
+          dz1 = det.b1 * v - det.a1 * d + dz2;
+          dz2 = det.b2 * v - det.a2 * d;
+          const abs = Math.abs(d);
+          env = abs > env ? band.att * env + (1 - band.att) * abs : band.rel * env + (1 - band.rel) * abs;
+          let over = 20 * Math.log10(env + 1e-9) - band.dynThresholdDb;
+          let dynCut = 0;
+          if (over > -knee) {
+            if (over < knee) over = ((over + knee) * (over + knee)) / (4 * knee);
+            dynCut = Math.min(band.dynRangeDb, over * (1 - 1 / Math.max(1.01, band.dynRatio || 2.5)));
+          }
+          const g = Math.max(-24, Math.min(12, band.gainDb - dynCut));
+          if (!bq || Math.abs(g - lastGain) > 0.05) {
+            bq = bqPeaking(sampleRate, band.freq, g, band.q || 1.8);
+            lastGain = g;
+          }
+          const y = bq.b0 * v + x1;
+          x1 = bq.b1 * v - bq.a1 * y + x2;
+          x2 = bq.b2 * v - bq.a2 * y;
+          x[i] = y;
+        }
+        // one state per channel (approximate: last channel wins for the detector envelope)
+        band.env = env;
+        band.dz1 = dz1;
+        band.dz2 = dz2;
+        band.bq = bq;
+        band.lastGain = lastGain;
+        band.x1 = x1;
+        band.x2 = x2;
+      }
+    }
+    return true;
+  }
+}
+
+class DeEsserProcessor extends AudioWorkletProcessor {
+  static get parameterDescriptors() {
+    return [
+      { name: 'threshold', defaultValue: -28, minValue: -60, maxValue: 0, automationRate: 'k-rate' },
+      { name: 'amount', defaultValue: 4, minValue: 0, maxValue: 14, automationRate: 'k-rate' },
+    ];
+  }
+
+  constructor(options) {
+    super();
+    const po = (options && options.processorOptions) || {};
+    this.setFreq(po.freq || 6000);
+    this.ratio = po.ratio || 4;
+    this.att = Math.exp(-1 / (0.0015 * sampleRate));
+    this.rel = Math.exp(-1 / (0.06 * sampleRate));
+    this.port.onmessage = (event) => {
+      const d = event.data || {};
+      if (d.type === 'config') {
+        if (d.freq) this.setFreq(d.freq);
+        if (d.ratio) this.ratio = d.ratio;
+      }
+    };
+  }
+
+  setFreq(freq) {
+    // lower crossover = cleaner split (less phase shift at the sibilance band itself)
+    const fc = Math.max(2800, freq * 0.7);
+    this.h1 = bqHighPass(sampleRate, fc, 0.7071);
+    this.h2 = this.h1;
+    this.state = [];
+  }
+
+  process(inputs, outputs, parameters) {
+    const input = inputs[0];
+    const output = outputs[0];
+    if (!input || input.length === 0) {
+      for (let c = 0; c < output.length; c++) output[c].fill(0);
+      return true;
+    }
+    const chCount = Math.min(input.length, output.length);
+    const frames = output[0].length;
+    const threshold = parameters.threshold[0];
+    const amount = parameters.amount[0];
+    while (this.state.length < chCount) {
+      this.state.push({ z1: 0, z2: 0, q1: 0, q2: 0, env: 0 });
+    }
+    for (let c = 0; c < chCount; c++) {
+      const src = input[c % input.length];
+      const o = output[c];
+      const st = this.state[c];
+      const h1c = this.h1;
+      const h2c = this.h2;
+      for (let i = 0; i < frames; i++) {
+        const v = src[i];
+        const h1 = h1c.b0 * v + st.z1;
+        st.z1 = h1c.b1 * v - h1c.a1 * h1 + st.z2;
+        st.z2 = h1c.b2 * v - h1c.a2 * h1;
+        const high = h2c.b0 * h1 + st.q1;
+        st.q1 = h2c.b1 * h1 - h2c.a1 * high + st.q2;
+        st.q2 = h2c.b2 * h1 - h2c.a2 * high;
+        const a = Math.abs(high);
+        st.env = a > st.env ? this.att * st.env + (1 - this.att) * a : this.rel * st.env + (1 - this.rel) * a;
+        const over = 20 * Math.log10(st.env + 1e-9) - threshold;
+        const reduction = over > 0 ? Math.min(amount, over * (1 - 1 / this.ratio)) : 0;
+        o[i] = v - high + high * dbToLin(-reduction);
+      }
+    }
+    return true;
+  }
+}
+
+class GainCurveProcessor extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    const po = (options && options.processorOptions) || {};
+    this.hop = po.hop || 0.01;
+    this.frame = 0;
+    this.setCurve(po.curve || []);
+    this.port.onmessage = (event) => {
+      const d = event.data || {};
+      if (d.type === 'curve') {
+        this.setCurve(d.curve || []);
+        this.frame = 0;
+      }
+    };
+  }
+
+  setCurve(dB) {
+    this.gains = new Float32Array(dB.length);
+    for (let i = 0; i < dB.length; i++) this.gains[i] = dbToLin(dB[i]);
+  }
+
+  gainAt(t) {
+    const g = this.gains;
+    if (!g || !g.length) return 1;
+    const x = t / this.hop;
+    const i = Math.floor(x);
+    if (i < 0) return g[0];
+    if (i >= g.length - 1) return g[g.length - 1];
+    const f = x - i;
+    return g[i] * (1 - f) + g[i + 1] * f;
+  }
+
+  process(inputs, outputs) {
+    const input = inputs[0];
+    const output = outputs[0];
+    if (!input || input.length === 0) {
+      for (let c = 0; c < output.length; c++) output[c].fill(0);
+      return true;
+    }
+    const frames = output[0].length;
+    for (let i = 0; i < frames; i++) {
+      const g = this.gainAt((this.frame + i) / sampleRate);
+      for (let c = 0; c < output.length; c++) {
+        output[c][i] = (input[c % input.length] ? input[c % input.length][i] : 0) * g;
+      }
+    }
+    this.frame += frames;
+    return true;
+  }
+}
+
+/* Radix-2 complex FFT for the formant shifter (size = 1024). */
+function fftComplex(re, im, inverse) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      let t = re[i];
+      re[i] = re[j];
+      re[j] = t;
+      t = im[i];
+      im[i] = im[j];
+      im[j] = t;
+    }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = ((inverse ? 2 : -2) * Math.PI) / len;
+    const wr = Math.cos(ang);
+    const wi = Math.sin(ang);
+    for (let i = 0; i < n; i += len) {
+      let cr = 1;
+      let ci = 0;
+      for (let k = 0; k < len / 2; k++) {
+        const ur = re[i + k];
+        const ui = im[i + k];
+        const vr = re[i + k + len / 2] * cr - im[i + k + len / 2] * ci;
+        const vi = re[i + k + len / 2] * ci + im[i + k + len / 2] * cr;
+        re[i + k] = ur + vr;
+        im[i + k] = ui + vi;
+        re[i + k + len / 2] = ur - vr;
+        im[i + k + len / 2] = ui - vi;
+        const ncr = cr * wr - ci * wi;
+        ci = cr * wi + ci * wr;
+        cr = ncr;
+      }
+    }
+  }
+  if (inverse) for (let i = 0; i < n; i++) {
+    re[i] /= n;
+    im[i] /= n;
+  }
+}
+
+class FormantShifterProcessor extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    const po = (options && options.processorOptions) || {};
+    this.N = 1024;
+    this.HOP = 256;
+    this.RING = 8192;
+    this.semis = po.semis || 0;
+    this.win = new Float32Array(this.N);
+    for (let i = 0; i < this.N; i++) this.win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (this.N - 1));
+    this.inRing = new Float32Array(this.RING);
+    this.outRing = new Float32Array(this.RING);
+    this.written = 0; // total input samples written
+    this.frameStart = 0; // next frame start (multiple of HOP)
+    this.emitted = 0; // total output samples emitted
+    this.port.onmessage = (event) => {
+      const d = event.data || {};
+      if (d.type === 'semis') this.semis = d.semis || 0;
+    };
+  }
+
+  processFrame() {
+    const N = this.N;
+    const R = this.RING;
+    const re = new Float32Array(N);
+    const im = new Float32Array(N);
+    const s = this.frameStart;
+    for (let i = 0; i < N; i++) re[i] = this.inRing[(s + i) % R] * this.win[i];
+    fftComplex(re, im, false);
+    const r = Math.pow(2, this.semis / 12);
+    if (Math.abs(r - 1) >= 0.002) {
+      // log-magnitude → real cepstrum → lifter → envelope
+      const cepRe = new Float32Array(N);
+      const cepIm = new Float32Array(N);
+      for (let k = 0; k <= N / 2; k++) cepRe[k] = Math.log(Math.max(Math.hypot(re[k], im[k]), 1e-6));
+      for (let k = 1; k < N / 2; k++) cepRe[N - k] = cepRe[k];
+      fftComplex(cepRe, cepIm, true);
+      const lifter = 36;
+      for (let k = 1; k < lifter; k++) {
+        const w = 0.5 + 0.5 * Math.cos((Math.PI * k) / lifter);
+        cepRe[k] *= w;
+        cepRe[N - k] *= w;
+      }
+      for (let k = lifter; k <= N - lifter; k++) cepRe[k] = 0;
+      cepIm.fill(0);
+      fftComplex(cepRe, cepIm, false);
+      const env = new Float32Array(N / 2 + 1);
+      for (let k = 0; k <= N / 2; k++) env[k] = Math.exp(Math.min(20, cepRe[k]));
+      for (let k = 1; k < N / 2; k++) {
+        const src = k / r;
+        let envW;
+        if (src <= N / 2) {
+          const k0 = Math.floor(src);
+          const k1 = Math.min(N / 2, k0 + 1);
+          const f = src - k0;
+          envW = env[k0] * (1 - f) + env[k1] * f;
+        } else envW = env[N / 2];
+        const ratio = Math.max(0.2, Math.min(5, envW / Math.max(env[k], 1e-9)));
+        re[k] *= ratio;
+        im[k] *= ratio;
+        re[N - k] = re[k];
+        im[N - k] = -im[k];
+      }
+    }
+    fftComplex(re, im, true);
+    for (let i = 0; i < N; i++) {
+      const p = (s + i) % R;
+      this.outRing[p] += re[i] * this.win[i];
+    }
+  }
+
+  process(inputs, outputs) {
+    const input = inputs[0];
+    const output = outputs[0];
+    if (!input || input.length === 0) {
+      for (let c = 0; c < output.length; c++) output[c].fill(0);
+      return true;
+    }
+    const frames = output[0].length;
+    const R = this.RING;
+    const ch = input[0];
+    for (let i = 0; i < frames; i++) {
+      this.inRing[this.written % R] = ch[i];
+      this.written++;
+    }
+    while (this.frameStart + this.N <= this.written) {
+      this.processFrame();
+      this.frameStart += this.HOP;
+    }
+    // emit samples whose covering frames have all been added (latency = HOP)
+    for (let i = 0; i < frames; i++) {
+      const p = this.emitted % R;
+      const v = this.emitted <= this.frameStart - this.HOP ? this.outRing[p] : 0;
+      this.outRing[p] = 0;
+      for (let c = 0; c < output.length; c++) output[c][i] = v;
+      this.emitted++;
+    }
+    return true;
+  }
+}
+
+class StereoImagerProcessor extends AudioWorkletProcessor {
+  static get parameterDescriptors() {
+    return [
+      { name: 'width', defaultValue: 1, minValue: 0, maxValue: 1.5, automationRate: 'k-rate' },
+      { name: 'bassMonoHz', defaultValue: 0, minValue: 0, maxValue: 400, automationRate: 'k-rate' },
+    ];
+  }
+
+  constructor() {
+    super();
+    this.hp = null;
+    this.state = { z1: 0, z2: 0 };
+    this.lastHz = -1;
+  }
+
+  process(inputs, outputs, parameters) {
+    const input = inputs[0];
+    const output = outputs[0];
+    if (!input || input.length === 0) {
+      for (let c = 0; c < output.length; c++) output[c].fill(0);
+      return true;
+    }
+    const frames = output[0].length;
+    const width = parameters.width[0];
+    const bassHz = parameters.bassMonoHz[0];
+    const L = input[0];
+    const Rch = input[1] || input[0];
+    if (bassHz > 20 && (!this.hp || Math.abs(bassHz - this.lastHz) > 1)) {
+      this.hp = bqHighPass(sampleRate, bassHz, 0.7071);
+      this.lastHz = bassHz;
+    }
+    const oL = output[0];
+    const oR = output[1] || output[0];
+    let z1 = this.state.z1;
+    let z2 = this.state.z2;
+    for (let i = 0; i < frames; i++) {
+      const l = L[i];
+      const rr = Rch[i];
+      const mid = (l + rr) * 0.5;
+      let side = (l - rr) * 0.5;
+      if (this.hp) {
+        const y = this.hp.b0 * side + z1;
+        z1 = this.hp.b1 * side - this.hp.a1 * y + z2;
+        z2 = this.hp.b2 * side - this.hp.a2 * y;
+        side = y;
+      }
+      side *= width;
+      oL[i] = mid + side;
+      if (output.length > 1) oR[i] = mid - side;
+    }
+    this.state.z1 = z1;
+    this.state.z2 = z2;
+    return true;
+  }
+}
+
+registerProcessor('dynamic-eq', DynamicEqProcessor);
+registerProcessor('de-esser', DeEsserProcessor);
+registerProcessor('gain-curve', GainCurveProcessor);
+registerProcessor('formant-shifter', FormantShifterProcessor);
+registerProcessor('stereo-imager', StereoImagerProcessor);
