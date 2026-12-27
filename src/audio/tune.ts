@@ -241,11 +241,59 @@ export function snapToScale(
   return { semis, cents: total - semis * 100 };
 }
 
-const SCALE_SETS: Record<ScaleName, number[]> = {
+export const SCALE_SETS: Record<ScaleName, number[]> = {
   major: [0, 2, 4, 5, 7, 9, 11],
   minor: [0, 2, 3, 5, 7, 8, 10],
   pentatonic: [0, 2, 4, 7, 9],
 };
+
+/** 음정이 반올림된 반음에서 이만큼(센트) 안에 있으면 '음정이 맞는' 것으로 본다. */
+export const SCALE_TOLERANCE_CENTS = 35;
+
+export type ScaleStatus = 'in' | 'out-of-scale' | 'off-pitch';
+
+export interface ScaleConformity {
+  /** 반올림한 반음이 현재 키·스케일 구성음이고 피치 편차도 허용 범위 안 → 파랑(정상) */
+  inScale: boolean;
+  status: ScaleStatus;
+  /** 반올림한 반음 (MIDI) */
+  roundedMidi: number;
+  /** 표시 음정과 가장 가까운 반음과의 편차 (cents) */
+  deviationCents: number;
+  /** 현재 키·스케일에서 가장 가까운 구성음 (MIDI) */
+  nearestScaleMidi: number;
+}
+
+/**
+ * 현재 키(`keyPcValue`)·스케일(`scale`) 기준으로 표시 음정이 스케일에 맞는지 판별한다.
+ * - 반올림한 반음이 스케일 구성음이 아니면 `out-of-scale` (이탈 음)
+ * - 구성음이지만 피치가 허용 범위를 벗어나면 `off-pitch` (음정 흔들림)
+ * - 둘 다 만족하면 `in` (스케일 정음)
+ */
+export function scaleConformity(
+  displayedMidi: number,
+  keyPcValue: number,
+  scale: ScaleName,
+  toleranceCents = SCALE_TOLERANCE_CENTS,
+): ScaleConformity {
+  const rounded = Math.round(displayedMidi);
+  const pc = ((rounded % 12) + 12) % 12;
+  const rel = (((pc - keyPcValue) % 12) + 12) % 12;
+  const deviationCents = Math.abs(displayedMidi - rounded) * 100;
+  const set = SCALE_SETS[scale] ?? SCALE_SETS.major;
+  const status: ScaleStatus = !set.includes(rel)
+    ? 'out-of-scale'
+    : deviationCents > toleranceCents
+      ? 'off-pitch'
+      : 'in';
+  return {
+    inScale: status === 'in',
+    status,
+    roundedMidi: rounded,
+    deviationCents,
+    nearestScaleMidi: nearestScaleMidi(displayedMidi, keyPcValue, scale),
+  };
+}
 
 function nearestScaleMidi(midi: number, keyPc: number, scale: ScaleName): number {
   const set = SCALE_SETS[scale];
@@ -307,4 +355,93 @@ export function bodyMedianMidi(note: TuneNote): number {
 /** Total cents offset a blob currently applies (semis + cents). */
 export function noteOffsetCents(note: TuneNote): number {
   return note.semis * 100 + note.cents;
+}
+
+/* ---------------------------------------------------------- Alt+클릭 자르기 */
+
+/** 자른 조각의 최소 길이(초). 양쪽 모두 이보다 짧아지면 자를 수 없다. */
+export const SPLIT_MIN_PIECE = 0.04;
+
+let splitSeq = 0;
+
+/** 원래 피치 곡선의 `t` 위치 음정 (선형 보간, 범위 밖이면 양끝 값). */
+function curveMidiAt(curve: TunePoint[], t: number, fallback: number): number {
+  if (!curve.length) return fallback;
+  if (t <= curve[0].t) return curve[0].midi;
+  const last = curve[curve.length - 1];
+  if (t >= last.t) return last.midi;
+  for (let i = 1; i < curve.length; i++) {
+    const a = curve[i - 1];
+    const b = curve[i];
+    if (t <= b.t) {
+      const span = b.t - a.t;
+      if (span <= 1e-9) return b.midi;
+      const k = (t - a.t) / span;
+      return a.midi + (b.midi - a.midi) * k;
+    }
+  }
+  return last.midi;
+}
+
+/**
+ * `Alt + 클릭`으로 음절 블록을 `t`(로컬 초) 에서 앞·뒤 두 조각으로 자른다.
+ * - 양쪽이 `minPiece`(기본 0.04초)보다 짧으면 자를 수 없어 `null`
+ * - `curve`도 `t` 기준으로 나누고, 잘린 경계의 보간 음정을 양쪽 곡선에 넣어 연속 유지
+ * - 각 조각의 `midi`는 조각 곡선의 중앙값, `semis`/`cents`는 부모가 지금 적용 중인
+ *   '표시 음정'을 그대로 유지하도록 다시 계산 → 자르기 전후로 들리는 음정이 같다
+ * - `bodyStart`/`bodyEnd`도 조각 길이에 맞춰 새로 계산 (어택·테일 보존)
+ */
+export function splitTuneNote(
+  note: TuneNote,
+  t: number,
+  minPiece = SPLIT_MIN_PIECE,
+): [TuneNote, TuneNote] | null {
+  const cut = Math.round(t * 1000) / 1000;
+  if (cut - note.start < minPiece || note.end - cut < minPiece) return null;
+
+  const boundaryMidi = curveMidiAt(note.curve, cut, note.midi);
+  const leftCurve: TunePoint[] = note.curve.filter((p) => p.t < cut - 1e-6).map((p) => ({ ...p }));
+  const rightCurve: TunePoint[] = note.curve.filter((p) => p.t > cut + 1e-6).map((p) => ({ ...p }));
+  // 잘린 경계에서 피치 곡선이 끊기지 않도록 보간점을 양쪽에 넣는다
+  leftCurve.push({ t: cut, midi: boundaryMidi });
+  rightCurve.unshift({ t: cut, midi: boundaryMidi });
+
+  const parentShown = note.midi + noteOffsetCents(note) / 100;
+  const seq = ++splitSeq;
+
+  const pieceOf = (start: number, end: number, curve: TunePoint[], id: string, lead?: number): TuneNote => {
+    const rawMidi = curve.length ? median(curve.map((p) => p.midi)) : note.midi;
+    const midi = Math.round(rawMidi * 100) / 100;
+    // 부모의 표시 음정을 그대로 이어받는다 (semis/cents 재계산)
+    const total = Math.round((parentShown - midi) * 100);
+    const semis = Math.trunc(total / 100);
+    const cents = total - semis * 100;
+    const dur = end - start;
+    const attack = Math.min(0.085, dur * 0.28);
+    const tail = Math.min(0.12, dur * 0.3);
+    const bStart = Math.round((start + attack) * 1000) / 1000;
+    const bEnd = Math.round(Math.max(bStart + 0.03, end - tail) * 1000) / 1000;
+    const hasBody = bEnd - bStart >= 0.03 && bStart > start && bEnd <= end;
+    const out: TuneNote = {
+      id,
+      start,
+      end,
+      midi,
+      semis,
+      cents,
+      color: note.color,
+      curve,
+    };
+    if (lead !== undefined) out.lead = lead;
+    if (hasBody) {
+      out.bodyStart = bStart;
+      out.bodyEnd = bEnd;
+    }
+    if (note.bodyAmount !== undefined) out.bodyAmount = note.bodyAmount;
+    return out;
+  };
+
+  const left = pieceOf(note.start, cut, leftCurve, `${note.id}~${seq}a`, note.lead);
+  const right = pieceOf(cut, note.end, rightCurve, `${note.id}~${seq}b`);
+  return [left, right];
 }

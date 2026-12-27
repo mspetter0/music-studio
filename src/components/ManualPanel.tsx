@@ -55,7 +55,7 @@ export function ManualPanel() {
         <span className="tob-ico">🎹</span>
         <span className="tob-text">
           <b>멜로다인 튠 에디터 열기</b>
-          <em>음절 블록 드래그 · 더블클릭 정음 스냅 · 피치 커브</em>
+          <em>음절 블록 드래그 · 더블클릭 정음 · Alt+클릭 자르기 · 트랙 클립 더블클릭으로 열기</em>
         </span>
         <span className="tob-arrow">›</span>
       </button>

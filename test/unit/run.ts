@@ -37,7 +37,16 @@ import {
   vocalRidePcm,
   type Pcm,
 } from '../../src/audio/dsp';
-import { analyzeTune, bodyMedianMidi, bodyRange, bodyTuneNote, snapToScale, keyPc } from '../../src/audio/tune';
+import {
+  analyzeTune,
+  bodyMedianMidi,
+  bodyRange,
+  bodyTuneNote,
+  scaleConformity,
+  snapToScale,
+  splitTuneNote,
+  keyPc,
+} from '../../src/audio/tune';
 import {
   applyGroupStep,
   applyMasterStep,
@@ -316,6 +325,80 @@ test('analyzeTune: 음절 블록마다 공격·테일을 뺀 몸통 구간을 �
   // whole-note snap still available
   const snapped = snapToScale(res.notes[0], 0, 'major');
   assert(typeof snapped.semis === 'number', 'snapToScale works');
+});
+
+test('scaleConformity: 스케일 정음(파랑) vs 이탈 음·음정 흔들림(빨강)', () => {
+  // C 장조 — C D E F G A B
+  assert(scaleConformity(60.0, keyPc('C'), 'major').inScale, 'C4 in C major');
+  assert(scaleConformity(60.2, keyPc('C'), 'major').status === 'in', 'C4 +20c is in tolerance');
+  const sharp = scaleConformity(61.0, keyPc('C'), 'major');
+  assert(!sharp.inScale && sharp.status === 'out-of-scale', `C#4 should be out of C major (${sharp.status})`);
+  const shaky = scaleConformity(62.45, keyPc('C'), 'major'); // D4 +45c → rounded D is in scale, pitch too far
+  assert(!shaky.inScale && shaky.status === 'off-pitch', `D4 +45c should be off-pitch (${shaky.status})`);
+  near(shaky.deviationCents, 45, 0.01, 'deviation cents');
+  near(shaky.roundedMidi, 62, 0, 'rounded midi');
+  // A 단조 — A B C D E F G (G# 이탈)
+  assert(scaleConformity(57.0, keyPc('A'), 'minor').inScale, 'A3 in A minor');
+  assert(scaleConformity(56.0, keyPc('A'), 'minor').status === 'out-of-scale', 'G#3 out of A minor');
+  // C 펜타토닉 — C D E G A (F·B 이탈)
+  assert(scaleConformity(65.0, keyPc('C'), 'pentatonic').status === 'out-of-scale', 'F4 out of C pentatonic');
+  assert(scaleConformity(67.0, keyPc('C'), 'pentatonic').inScale, 'G4 in C pentatonic');
+  // 전체 정음 스냅을 실행하면 표시 음정이 스케일 정음(파랑)으로 바뀐다
+  const note = { id: 's1', start: 0, end: 0.5, midi: 61.23, semis: 0, cents: 0, color: 0, curve: [], bodyStart: 0.05, bodyEnd: 0.4 };
+  const before = scaleConformity(note.midi, keyPc('C'), 'major');
+  assert(!before.inScale, '61.23 (C#4) starts out of scale');
+  const tuned = { ...note, ...bodyTuneNote(note, keyPc('C'), 'major', 1) };
+  const after = scaleConformity(tuned.midi + tuned.semis + tuned.cents / 100, keyPc('C'), 'major');
+  assert(after.inScale && after.status === 'in', 'body tune → scale tone (blue)');
+});
+
+test('splitTuneNote: Alt+클릭 위치에서 곡선·표시 음정·몸통을 유지한 채 두 조각으로 자른다', () => {
+  const note = {
+    id: 'n9',
+    start: 1.0,
+    end: 1.6,
+    midi: 62.3,
+    semis: 1,
+    cents: -20,
+    color: 3,
+    curve: [
+      { t: 1.0, midi: 61.9 },
+      { t: 1.15, midi: 62.2 },
+      { t: 1.3, midi: 62.4 },
+      { t: 1.45, midi: 62.5 },
+      { t: 1.58, midi: 62.1 },
+    ],
+    bodyStart: 1.08,
+    bodyEnd: 1.48,
+    bodyAmount: 0.5,
+  };
+  const shown = note.midi + (note.semis * 100 + note.cents) / 100;
+  const parts = splitTuneNote(note, 1.31);
+  assert(parts !== null, 'split should succeed');
+  const [a, b] = parts!;
+  assert(a.id !== b.id && a.id !== note.id && b.id !== note.id, 'unique ids');
+  near(a.start, 1.0, 1e-9, 'left start');
+  near(a.end, 1.31, 1e-9, 'left end = cut');
+  near(b.start, 1.31, 1e-9, 'right start = cut');
+  near(b.end, 1.6, 1e-9, 'right end');
+  // 잘리기 전후로 들리는 음정(표시 음정)이 같아야 한다
+  near(a.midi + (a.semis * 100 + a.cents) / 100, shown, 0.011, 'left displayed pitch kept');
+  near(b.midi + (b.semis * 100 + b.cents) / 100, shown, 0.011, 'right displayed pitch kept');
+  // 곡선은 t 기준으로 앞뒤에 나뉘고 경계 보간점을 포함
+  assert(a.curve.every((p) => p.t <= 1.31 + 1e-9) && a.curve[a.curve.length - 1].t === 1.31, 'left curve ends at cut');
+  assert(b.curve.every((p) => p.t >= 1.31 - 1e-9) && b.curve[0].t === 1.31, 'right curve starts at cut');
+  assert(a.curve.length >= 3 && b.curve.length >= 3, `curve split sizes ${a.curve.length}/${b.curve.length}`);
+  // 몸통 구간은 각 조각 안에서 다시 계산
+  assert(a.bodyStart! > a.start && a.bodyEnd! <= a.end, 'left body inside piece');
+  assert(b.bodyStart! > b.start && b.bodyEnd! <= b.end, 'right body inside piece');
+  assert(a.bodyAmount === 0.5 && b.bodyAmount === 0.5, 'bodyAmount kept');
+  // 너무 짧은 조각은 자를 수 없다 (양쪽 최소 0.04초)
+  assert(splitTuneNote(note, 1.03) === null, 'too-short left rejected');
+  assert(splitTuneNote(note, 1.57) === null, 'too-short right rejected');
+  assert(splitTuneNote(note, 1.0) === null, 'at start rejected');
+  // 다시 자르면 또 다른 고유 id
+  const again = splitTuneNote(b, 1.45)!;
+  assert(again && again[0].id !== a.id && again[1].id !== b.id && again[0].id !== again[1].id, 'second split ids unique');
 });
 
 section('3. 피치 시프터 · 인공 화음 · 포먼트');

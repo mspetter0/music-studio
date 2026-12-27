@@ -4413,6 +4413,21 @@ input[type='range']::-webkit-slider-thumb {
   color: #6b7f93;
   border-color: #1a2531;
 }
+.tune-swatch {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  margin-right: 3px;
+  vertical-align: -1px;
+}
+.tune-swatch.in {
+  background: #58b4f6;
+}
+.tune-swatch.out {
+  background: #f86d6d;
+  margin-left: 5px;
+}
 .tune-message {
   color: #a9d9e8;
   min-width: 0;

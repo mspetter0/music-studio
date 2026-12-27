@@ -4,13 +4,17 @@ import { engine } from '../audio/engine';
 import { NOTE_NAMES } from '../audio/analysis';
 import {
   analyzeTune,
-  BLOB_PALETTE,
   bodyRange,
   bodyTuneNote,
   keyPc,
   midiToLabel,
   perfectTune,
+  scaleConformity,
+  SCALE_TOLERANCE_CENTS,
   snapToScale,
+  SPLIT_MIN_PIECE,
+  splitTuneNote,
+  type ScaleStatus,
   type TuneAnalysis,
 } from '../audio/tune';
 import type { Clip, PitchDrawPoint, ScaleName, TuneNote } from '../types';
@@ -36,6 +40,27 @@ interface DragState {
   x: number;
   y: number;
   orig: TuneNote;
+  /** Alt를 누른 채 블록을 누른 경우: 움직이지 않고 떼면 이 위치(로컬 초)에서 음절을 자른다 */
+  splitAt?: number;
+}
+
+/** 스케일 정합 색: 정상(스케일 정음)=파랑 계열 / 이탈·음정 흔들림=빨강 계열. */
+interface BlobTone {
+  fill: string;
+  edge: string;
+  ink: string;
+}
+const TONE_IN: BlobTone = { fill: '#58b4f6', edge: '#1c7ab8', ink: '#03223a' }; // 파랑 — 스케일 정음
+const TONE_OUT: BlobTone = { fill: '#f86d6d', edge: '#b62222', ink: '#3d0707' }; // 빨강 — 이탈 음 / 음정 흔들림
+const TONE_OFF_PITCH: BlobTone = { fill: '#fb8574', edge: '#c23a1e', ink: '#3d0a05' }; // 빨강 계열 — 스케일 반음이지만 음정이 크게 벗어남
+
+function blobTone(status: ScaleStatus): BlobTone {
+  if (status === 'in') return TONE_IN;
+  return status === 'off-pitch' ? TONE_OFF_PITCH : TONE_OUT;
+}
+
+function scaleStatusText(status: ScaleStatus): string {
+  return status === 'in' ? '스케일 정음' : status === 'out-of-scale' ? '스케일 이탈' : '음정 흔들림(이탈)';
 }
 
 interface Tip {
@@ -94,6 +119,8 @@ export function TuneEditor() {
   const drawingRef = useRef(false);
   const drawStrokeRef = useRef<PitchDrawPoint[]>([]);
   const undoRef = useRef<{ notes: TuneNote[]; draw: PitchDrawPoint[] }[]>([]);
+  /** Alt+클릭(자르기)과 Alt+드래그(미세 조정)를 가르기 위한 포인터 이동 기록 */
+  const dragMetaRef = useRef<{ moved: boolean; undoPushed: boolean }>({ moved: false, undoPushed: false });
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const gridRef = useRef<HTMLDivElement>(null);
@@ -342,6 +369,7 @@ export function TuneEditor() {
     /* pitch contour + blobs */
     const off = (n: TuneNote) => n.semis * 100 + n.cents;
     const ordered = [...notes].sort((a, b) => a.start - b.start);
+    const kpc = keyPc(keyRoot);
 
     // connector lines between neighbouring syllables (the vocal glide)
     ctx.lineWidth = 1.6;
@@ -362,8 +390,10 @@ export function TuneEditor() {
       const x1 = xOf(n.start);
       const x2 = xOf(n.end);
       const w = Math.max(6, x2 - x1);
-      const pal = BLOB_PALETTE[n.color % BLOB_PALETTE.length];
       const displayMidi = n.midi + off(n) / 100;
+      // 현재 키·스케일 정합 여부로 색 결정 — 정음=파랑 / 이탈·음정 흔들림=빨강
+      const conf = scaleConformity(displayMidi, kpc, scale);
+      const pal = blobTone(conf.status);
       const bh = Math.max(8, Math.min(rowH - 1, rowH * 0.88));
       const cy = yOf(displayMidi);
       const top = cy - bh / 2;
@@ -416,7 +446,7 @@ export function TuneEditor() {
       }
 
       if (w > 30 && rowH >= 13) {
-        ctx.fillStyle = paletteInk(n.color);
+        ctx.fillStyle = pal.ink;
         ctx.font = `600 ${Math.min(9, bh - 3)}px ui-monospace, monospace`;
         ctx.textBaseline = 'middle';
         const label = midiToLabel(displayMidi);
@@ -493,7 +523,7 @@ export function TuneEditor() {
     ctx.fillStyle = 'rgba(226,238,250,0.35)';
     ctx.font = '8px ui-monospace, monospace';
     ctx.fillText(`${midiToLabel(MIDI_HIGH)} ↑`, KEY_W + 6, height - 8);
-  }, [notes, selectedId, hoverId, pps, rowH, width, height, xOf, yOf, clip, speed, state.bpm, state.beatsPerBar, bodyMode, drawPts]);
+  }, [notes, selectedId, hoverId, pps, rowH, width, height, xOf, yOf, clip, speed, state.bpm, state.beatsPerBar, bodyMode, drawPts, keyRoot, scale]);
 
   useEffect(() => {
     drawBase();
@@ -601,13 +631,22 @@ export function TuneEditor() {
       return;
     }
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-    pushUndo();
+    // Alt+클릭: 움직이지 않고 떼면 이 위치에서 음절을 자른다. Alt+드래그는 기존처럼 미세 조정(fine).
+    const altSplit = e.altKey;
+    const splitAt = altSplit ? clamp((x - KEY_W) / pps, hit.start, hit.end) : undefined;
+    if (!altSplit) pushUndo();
+    dragMetaRef.current = { moved: false, undoPushed: false };
     const dxL = Math.abs(x - xOf(hit.start));
     const dxR = Math.abs(x - xOf(hit.end));
-    const mode: DragMode = Math.min(dxL, dxR) <= EDGE_PX ? (dxL <= dxR ? 'resize-l' : 'resize-r') : 'move';
+    const nearEdge = Math.min(dxL, dxR) <= EDGE_PX;
+    const mode: DragMode = altSplit ? 'move' : nearEdge ? (dxL <= dxR ? 'resize-l' : 'resize-r') : 'move';
     setSelectedId(hit.id);
-    setDrag({ mode, noteId: hit.id, x, y, orig: { ...hit } });
-    if (mode !== 'move') setMessage(`${midiToLabel(hit.midi)} 음절 길이 조절 · ${hit.start.toFixed(2)}–${hit.end.toFixed(2)}s`);
+    setDrag({ mode, noteId: hit.id, x, y, orig: { ...hit }, splitAt });
+    if (splitAt !== undefined) {
+      setMessage(`Alt+클릭 → ${splitAt.toFixed(2)}s에서 음절 자르기 (그대로 떼면 자르기 · 끌면 미세 조정)`);
+    } else if (mode !== 'move') {
+      setMessage(`${midiToLabel(hit.midi)} 음절 길이 조절 · ${hit.start.toFixed(2)}–${hit.end.toFixed(2)}s`);
+    }
   };
 
   const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -635,6 +674,18 @@ export function TuneEditor() {
     }
     const orig = drag.orig;
     if (drag.mode === 'move') {
+      // Alt+클릭 후 끌기: 3px 넘게 움직이면 자르기를 취소하고 미세 드래그(fine)로 전환
+      if (drag.splitAt !== undefined && !dragMetaRef.current.moved) {
+        if (Math.hypot(x - drag.x, y - drag.y) <= 3) {
+          setTip({ x: x + 14, y: y - 12, text: `Alt+클릭 → ${drag.splitAt.toFixed(2)}s에서 음절 자르기 (끌면 미세 조정)` });
+          return;
+        }
+        dragMetaRef.current.moved = true;
+        if (!dragMetaRef.current.undoPushed) {
+          pushUndo();
+          dragMetaRef.current.undoPushed = true;
+        }
+      }
       const fine = e.altKey || e.shiftKey;
       const rawSemis = (drag.y - y) / rowH;
       const baseCents = orig.semis * 100 + orig.cents;
@@ -644,6 +695,7 @@ export function TuneEditor() {
       const cents = total - semis * 100;
       const shownBefore = orig.midi + baseCents / 100;
       const shownAfter = orig.midi + total / 100;
+      const conf = scaleConformity(shownAfter, keyPc(keyRoot), scale);
       const next = notesRef.current.map((n) => (n.id === orig.id ? { ...n, semis, cents } : n));
       setNotes(next);
       setTip({
@@ -651,9 +703,9 @@ export function TuneEditor() {
         y: y - 12,
         text: `${deltaCents >= 0 ? '+' : ''}${(total - baseCents) / 100} 반음 · ${midiToLabel(shownBefore)} → ${midiToLabel(shownAfter)}${
           fine ? ` (${cents >= 0 ? '+' : ''}${cents}¢)` : ''
-        }`,
+        } · ${scaleStatusText(conf.status)}`,
       });
-      setMessage(`${midiToLabel(shownAfter)} · ${semis >= 0 ? '+' : ''}${semis}st ${cents >= 0 ? '+' : ''}${cents}¢`);
+      setMessage(`${midiToLabel(shownAfter)} · ${semis >= 0 ? '+' : ''}${semis}st ${cents >= 0 ? '+' : ''}${cents}¢ · ${scaleStatusText(conf.status)}`);
     } else {
       const dt = (x - drag.x) / pps;
       let start = orig.start;
@@ -684,6 +736,34 @@ export function TuneEditor() {
       return;
     }
     if (!drag) return;
+    // Alt+클릭(움직임 없음) → 누른 위치에서 음절 블록을 앞·뒤 두 조각으로 자른다
+    if (drag.splitAt !== undefined && !dragMetaRef.current.moved) {
+      const target = notesRef.current.find((n) => n.id === drag.noteId);
+      const cutAt = drag.splitAt;
+      setDrag(null);
+      setTip(null);
+      dragMetaRef.current = { moved: false, undoPushed: false };
+      if (!target || !clip) return;
+      const pieces = splitTuneNote(target, cutAt, SPLIT_MIN_PIECE);
+      if (!pieces) {
+        setMessage(`양쪽 조각이 ${SPLIT_MIN_PIECE.toFixed(2)}초 이상이어야 자를 수 있습니다 · 블록 가운데를 Alt+클릭하세요`);
+        actions.toast(`너무 짧은 조각은 자를 수 없습니다 (양쪽 ${SPLIT_MIN_PIECE.toFixed(2)}초 이상 필요)`, 'err');
+        return;
+      }
+      pushUndo();
+      const [a, b] = pieces;
+      const next = notesRef.current.flatMap((n) => (n.id === target.id ? [a, b] : n));
+      setNotes(next);
+      setSelectedId(b.id);
+      actions.setTuneNotes(clip.clip.id, next);
+      const shown = a.midi + (a.semis * 100 + a.cents) / 100;
+      setMessage(
+        `${midiToLabel(shown)} 음절을 ${cutAt.toFixed(2)}s에서 두 조각으로 잘랐습니다 (${(a.end - a.start).toFixed(2)}s + ${(b.end - b.start).toFixed(2)}s) · Alt+클릭 자르기`,
+      );
+      actions.toast(`음절을 두 조각으로 잘랐습니다 · ${cutAt.toFixed(2)}s (되돌리기 가능)`, 'ok');
+      return;
+    }
+    dragMetaRef.current = { moved: false, undoPushed: false };
     setDrag(null);
     setTip(null);
     if (clip) actions.setTuneNotes(clip.clip.id, notesRef.current);
@@ -782,6 +862,22 @@ export function TuneEditor() {
     setMessage('마지막 튠 편집을 되돌렸습니다');
   };
 
+  /* Ctrl+Z / ⌘Z = 마지막 튠 편집 되돌리기 (Alt+클릭 자르기 포함) */
+  useEffect(() => {
+    if (!tune.open) return;
+    const onUndoKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.shiftKey) return;
+      if (e.key.toLowerCase() !== 'z') return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      e.preventDefault();
+      undoLast();
+    };
+    window.addEventListener('keydown', onUndoKey);
+    return () => window.removeEventListener('keydown', onUndoKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tune.open, clip]);
+
   const zoomX = (factor: number) => setPps((p) => clamp(Math.round(p * factor), PPS_MIN, PPS_MAX));
   const zoomY = (delta: number) => setRowH((r) => clamp(r + delta, ROW_MIN, ROW_MAX));
 
@@ -811,6 +907,14 @@ export function TuneEditor() {
   }, [notes]);
 
   const selected = notes.find((n) => n.id === selectedId) ?? null;
+  const kpc = keyPc(keyRoot);
+  const conformity = useMemo(
+    () => notes.map((n) => scaleConformity(n.midi + (n.semis * 100 + n.cents) / 100, kpc, scale, SCALE_TOLERANCE_CENTS)),
+    [notes, kpc, scale],
+  );
+  const inScaleCount = conformity.reduce((sum, c) => sum + (c.inScale ? 1 : 0), 0);
+  const outOfScaleCount = notes.length - inScaleCount;
+  const selectedConf = selected ? scaleConformity(selected.midi + (selected.semis * 100 + selected.cents) / 100, kpc, scale, SCALE_TOLERANCE_CENTS) : null;
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -829,15 +933,21 @@ export function TuneEditor() {
       bodyMode,
       drawMode,
       undoDepth,
+      keyRoot,
+      scale,
+      scaleToleranceCents: SCALE_TOLERANCE_CENTS,
+      inScaleCount,
+      outOfScaleCount,
       formant: clip?.clip.formant ?? 0,
       transpose: clip?.clip.pitchSemis ?? 0,
       fineCents: clip?.clip.pitchCents ?? 0,
       tuneMode: clip?.clip.tuneMode ?? null,
       pitchDrawCount: drawPts.length,
       pitchDraw: drawPts.map((p) => ({ ...p })),
-      notes: notes.map((n) => {
+      notes: notes.map((n, i) => {
         const shown = n.midi + (n.semis * 100 + n.cents) / 100;
         const body = bodyRange(n);
+        const conf = conformity[i];
         return {
           id: n.id,
           start: n.start,
@@ -854,10 +964,15 @@ export function TuneEditor() {
           bodyEnd: body.end,
           body: body.hasBody,
           bodyAmount: n.bodyAmount ?? null,
+          inScale: conf.inScale,
+          scaleStatus: conf.status,
+          scaleDeviationCents: Math.round(conf.deviationCents * 10) / 10,
+          nearestScaleLabel: midiToLabel(conf.nearestScaleMidi),
+          curvePoints: n.curve.length,
         };
       }),
     };
-  }, [tune.open, clip, notes, pps, rowH, width, height, driftBefore, driftAfter, xOf, yOf, duration, bodyMode, drawMode, undoDepth, drawPts]);
+  }, [tune.open, clip, notes, conformity, pps, rowH, width, height, keyRoot, scale, inScaleCount, outOfScaleCount, driftBefore, driftAfter, xOf, yOf, duration, bodyMode, drawMode, undoDepth, drawPts]);
 
   if (!tune.open) return null;
 
@@ -974,10 +1089,14 @@ export function TuneEditor() {
           >
             {state.isPlaying ? '⏸ 정지' : '▶ 재생'}
           </button>
-          <span className="tune-hint">
+          <span
+            className="tune-hint"
+            data-test="tune-hint"
+            title="블록 드래그 = 음정 이동 · 더블클릭 = 완벽한 정음 스냅 · Alt+클릭 = 음절 자르기 · 파랑 = 스케일 정음 / 빨강 = 이탈 음(스케일 밖 또는 음정 흔들림)"
+          >
             {drawMode
               ? '✏️ 그리기 모드 — 피아노 롤을 눌러 끌면 그 음정선을 소리가 따라갑니다'
-              : '블록 드래그 · 더블클릭 정음 · 양 끝 길이 · 어택/테일은 어두운 구간(보존)'}
+              : '드래그 음정 · 더블클릭 정음 · Alt+클릭 자르기 · 파랑=스케일 정음 / 빨강=이탈 · 어택/테일 어두운 구간(보존)'}
           </span>
         </div>
 
@@ -1096,8 +1215,12 @@ export function TuneEditor() {
                   selected.semis !== 0 || selected.cents !== 0
                     ? `${selected.semis >= 0 ? '+' : ''}${selected.semis}st ${selected.cents >= 0 ? '+' : ''}${selected.cents}¢`
                     : '원음'
-                }`
+                } · ${selectedConf ? scaleStatusText(selectedConf.status) : ''}`
               : '블록을 선택하세요'}
+          </span>
+          <span className="tune-chip" data-test="tune-scale-fit" title={`현재 ${keyRoot} ${scale === 'major' ? '장조' : scale === 'minor' ? '단조' : '펜타토닉'} 기준 — 파랑 = 스케일 정음, 빨강 = 이탈 음(스케일 밖 또는 ±${SCALE_TOLERANCE_CENTS}¢ 초과)`}>
+            <i className="tune-swatch in" /> 정음 <b>{inScaleCount}</b>
+            <i className="tune-swatch out" /> 이탈 <b>{outOfScaleCount}</b>
           </span>
           <span className="tune-chip dim" data-test="tune-drift">
             원음 흔들림 ±{driftBefore !== null ? driftBefore.toFixed(0) : '–'}¢ → 현재 ±
@@ -1113,7 +1236,8 @@ export function TuneEditor() {
             {message}
           </span>
           <span className="tune-legend">
-            <i style={{ background: BLOB_PALETTE[0].fill }} /> 음절 블록
+            <i style={{ background: TONE_IN.fill }} data-test="tune-legend-in" /> 파랑=정음
+            <i style={{ background: TONE_OUT.fill }} data-test="tune-legend-out" /> 빨강=이탈
             <i className="line" /> 실제 피치 커브
             <i style={{ background: '#f472b6' }} /> 그린 음정선
           </span>
@@ -1121,10 +1245,6 @@ export function TuneEditor() {
       </div>
     </div>
   );
-}
-
-function paletteInk(color: number): string {
-  return BLOB_PALETTE[color % BLOB_PALETTE.length].ink;
 }
 
 function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {

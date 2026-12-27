@@ -508,6 +508,17 @@ function TrackLane({
     setDrag(null);
   };
 
+  /** 클립 더블클릭 → 바로 멜로다인 튠 에디터 열기 (보컬·오디오 클립 공통) */
+  const onDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const t = (e.clientX - rect.left) / zoom;
+    const hit = [...track.clips].reverse().find((c) => t >= c.start - 2 / zoom && t <= c.start + c.duration + 2 / zoom);
+    if (!hit) return;
+    actions.selectTrack(track.id);
+    actions.selectClip(track.id, hit.id);
+    actions.openTuneEditor(hit.id);
+  };
+
   return (
     <div className={`lane-row ${selected ? 'selected' : ''}`} style={{ height: LANE_H }}>
       <div className="track-head" style={{ width: HEAD_W }}>
@@ -581,10 +592,12 @@ function TrackLane({
         ref={canvasRef}
         className="lane-canvas"
         style={{ width, height: LANE_H }}
+        title="클립을 더블클릭하면 멜로다인 튠 에디터가 열립니다"
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
         onPointerCancel={onPointerUp}
+        onDoubleClick={onDoubleClick}
       />
     </div>
   );
@@ -606,7 +619,7 @@ function ClipInspector() {
     return (
       <div className="clip-inspector empty">
         <span>클립을 선택하면 구간·페이드·게인을 세밀하게 조정할 수 있습니다.</span>
-        <span className="kbd-hint">파형을 드래그해 이동 · 양 끝을 끌어 자르기(Trim)</span>
+        <span className="kbd-hint">파형을 드래그해 이동 · 양 끝을 끌어 자르기(Trim) · 클립을 더블클릭하면 튠 에디터 열기</span>
       </div>
     );
   }
@@ -674,7 +687,7 @@ function ClipInspector() {
         </label>
       </div>
       <div className="ci-actions">
-        <button className="mini-btn" type="button" data-test="ci-tune" onClick={() => actions.openTuneEditor(clip.id)}>
+        <button className="mini-btn" type="button" data-test="ci-tune" title="클립을 더블클릭해도 바로 열립니다" onClick={() => actions.openTuneEditor(clip.id)}>
           🎹 멜로다인 튠 에디터
         </button>
         {(track.kind === 'mr' || track.kind === 'vocal') && (
