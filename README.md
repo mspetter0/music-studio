@@ -199,6 +199,7 @@ python3 test/e2e_genre.py                # 장르 프리셋 · 곡명/파일/샘
 python3 test/e2e_manual.py               # 수동 음정 · 박자 · 키 탭 (+ 렌더 WAV FFT 검증)
 python3 test/e2e_melodyne.py             # 멜로다인 튠 에디터 (+ 렌더 WAV 피치 검증)
 python3 test/e2e_tune_convenience.py     # 튠 편의기능 3종 (클립 더블클릭 열기 · 파랑/빨강 스케일 색 · Alt+클릭 자르기/Undo)
+python3 test/e2e_tune_pages.py           # 배포 사이트에서 튠 편의기능 3종 실접속 검증
 python3 test/e2e_mr.py                   # 노래방 MR 검색 · 임베드 재생 · 무료 반주 파일 적재
 python3 test/e2e_mic.py                  # 외부 마이크 녹음 (+ 입력 WAV 대비 파형·피치·클리핑 수치 검증)
 python3 test/e2e_upload.py               # 보컬 파일 업로드 (+ 믹스다운 투명도 THD·스테레오·피치 수치 검증)
